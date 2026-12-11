@@ -1,0 +1,13 @@
+<Window
+    x:Class="NotchIsland.App.Views.WallpaperWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:win2d="using:Microsoft.Graphics.Canvas.UI.Xaml"
+    Title="Live Wallpaper Surface">
+
+    <Grid Background="#000000">
+        <win2d:CanvasSwapChainPanel
+            x:Name="VideoSwapChainPanel"
+            SizeChanged="VideoSwapChainPanel_SizeChanged" />
+    </Grid>
+</Window>
