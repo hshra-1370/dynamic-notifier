@@ -176,8 +176,13 @@ public sealed partial class IslandWindow : Window
     private double _hostHeightDip = CollapsedIdleHeightDip;
     private double _collapsedStageWidth = CollapsedIdleWidthDip;
     private double _collapsedStageHeight = CollapsedIdleHeightDip;
+    private double _collapsedContentWidthDip = CollapsedIdleWidthDip;
+    private double _collapsedContentHeightDip = CollapsedIdleHeightDip;
     private double _expandedStageWidth = ExpandedWidthDip;
     private double _expandedStageHeight = ExpandedMediaHeightDip;
+    private double _expandedContentWidthDip = ExpandedWidthDip;
+    private double _expandedContentHeightDip = ExpandedMediaHeightDip;
+    private double _quickTileGridMinHeightDip = QuickCapsuleDefaultHeightDip;
     private bool _isSlidingOut;
     private long _lastRenderTimestamp = Stopwatch.GetTimestamp();
     private bool _isGeometryAnimating;
@@ -369,7 +374,6 @@ public sealed partial class IslandWindow : Window
         {
             ApplyBatteryUi(batteryOverride);
         }
-        ApplyQuickControlsLayout(_settingsService.Current);
 
         SetExpanded(expanded);
         SelectTab(tab);
@@ -382,6 +386,7 @@ public sealed partial class IslandWindow : Window
         RefreshClipboardListUi();
         RefreshNotificationsListUi();
         RefreshToolsStatusListUi();
+        ApplyVisualSettings(_settingsService.Current, syncGeometry: false);
         if (!expanded && notificationBannerOverride is not null)
         {
             ShowIncomingNotificationBanner(notificationBannerOverride, isPreview: true);
@@ -723,9 +728,9 @@ public sealed partial class IslandWindow : Window
         Math.Abs(prev.GlassOpacityPercent - next.GlassOpacityPercent) >= 0.01 ||
         Math.Abs(prev.GlassBlurPercent - next.GlassBlurPercent) >= 0.01;
 
-    private static readonly SolidColorBrush LiquidGlassShellFillBrush = new(Color.FromArgb(4, 255, 255, 255));
+    // Keep near-transparent black (not white) so hit-testing and offline previews work with zero white edge fringe.
+    private static readonly SolidColorBrush LiquidGlassShellFillBrush = new(Color.FromArgb(4, 0, 0, 0));
     private static readonly SolidColorBrush PureBlackShellFillBrush = new(Color.FromArgb(248, 6, 7, 10));
-    private static readonly SolidColorBrush PureBlackBorderFillBrush = new(Color.FromArgb(40, 255, 255, 255));
 
     private void ApplyVisualSettings(IslandSettings settings, bool syncGeometry = true)
     {
@@ -742,12 +747,14 @@ public sealed partial class IslandWindow : Window
             UpdateGlassTintFromTrack(settings);
             _acrylicBackdrop.SetGlassEnabled(true);
             // Keep a virtually invisible non-zero XAML fill so hit-testing and offline RenderTargetBitmap silhouettes still detect the pill interior,
-            // while AlwaysActiveAcrylicBackdrop + LiquidGlassLensRenderer render the real DWM refractive crystal glass.
+            // while AlwaysActiveAcrylicBackdrop + LiquidGlassLensRenderer render the borderless DWM refractive crystal glass.
             IslandShell.Background = isNotch ? null : LiquidGlassShellFillBrush;
+            IslandShell.BorderBrush = null;
             IslandShell.BorderThickness = new Thickness(0);
             NotchSurfacePath.Visibility = isNotch ? Visibility.Visible : Visibility.Collapsed;
             NotchSurfacePath.Fill = LiquidGlassShellFillBrush;
             NotchStrokePath.Visibility = Visibility.Collapsed;
+            NotchStrokePath.Stroke = null;
             AccentAmbientOverlay.Opacity = IsMediaActive && _activeTab == IslandTab.Media ? 0.14 : 0.0;
             LiquidGlassRimImage.Visibility = Visibility.Visible;
         }
@@ -756,20 +763,18 @@ public sealed partial class IslandWindow : Window
             _acrylicBackdrop.SetGlassEnabled(false);
             UpdateMediaAmbientVisibility(settings);
             IslandShell.Background = isNotch ? null : PureBlackShellFillBrush;
-            IslandShell.BorderBrush = PureBlackBorderFillBrush;
-            IslandShell.BorderThickness = isNotch
-                ? new Thickness(0)
-                : new Thickness(1);
+            IslandShell.BorderBrush = null;
+            IslandShell.BorderThickness = new Thickness(0);
             NotchSurfacePath.Visibility = isNotch ? Visibility.Visible : Visibility.Collapsed;
             NotchSurfacePath.Fill = PureBlackShellFillBrush;
-            NotchStrokePath.Visibility = isNotch ? Visibility.Visible : Visibility.Collapsed;
-            NotchStrokePath.Stroke = PureBlackBorderFillBrush;
+            NotchStrokePath.Visibility = Visibility.Collapsed;
+            NotchStrokePath.Stroke = null;
             LiquidGlassRimImage.Visibility = Visibility.Collapsed;
         }
 
         UpdateThemeIcons(settings);
-        ApplyQuickControlsLayout(settings);
         ApplyTypographySettings(settings);
+        ApplyQuickControlsLayout(settings);
         if (syncGeometry)
         {
             UpdateTargetGeometry(animate: false);
@@ -801,16 +806,46 @@ public sealed partial class IslandWindow : Window
             entry.Text.SetValue(BaselineFontSizeProperty, baseSize);
         }
 
-        IdleOnlyClockText.Measure(new Windows.Foundation.Size(600, 120));
-        _measuredIdleTextWidth = IdleOnlyClockText.DesiredSize.Width;
-        _measuredIdleTextHeight = IdleOnlyClockText.DesiredSize.Height;
+        RefreshIdleClockMetrics();
 
         _lastTypographyFontFamily = settings.FontFamily;
         _lastTypographyFontSize = settings.FontSize;
     }
 
-    private double ScaleTypographySize(double baseSize) =>
-        Math.Clamp(Math.Round(baseSize * _currentFontScale, 1), 8.0, 32.0);
+    private void RefreshIdleClockMetrics()
+    {
+        if (IdleOnlyClockText.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        IdleOnlyClockText.Measure(new Windows.Foundation.Size(600, 160));
+        if (IdleOnlyClockText.DesiredSize.Width > 1 && IdleOnlyClockText.DesiredSize.Height > 1)
+        {
+            _measuredIdleTextWidth = IdleOnlyClockText.DesiredSize.Width;
+            _measuredIdleTextHeight = IdleOnlyClockText.DesiredSize.Height;
+        }
+    }
+
+    private double ScaleTypographySize(double baseSize)
+    {
+        double factor;
+        if (_currentFontScale <= 1.0 || baseSize >= 13.0)
+        {
+            factor = _currentFontScale;
+        }
+        else if (baseSize <= 11.5)
+        {
+            // Keep compact chrome labels readable while preventing fixed chips/badges from overflowing.
+            factor = 1.0 + (_currentFontScale - 1.0) * 0.48;
+        }
+        else
+        {
+            factor = 1.0 + (_currentFontScale - 1.0) * 0.72;
+        }
+
+        return Math.Clamp(Math.Round(baseSize * factor, 1), 8.0, 30.0);
+    }
 
     private void ApplyTypographyRecursive(DependencyObject root, HashSet<DependencyObject> visited)
     {
@@ -2080,12 +2115,66 @@ public sealed partial class IslandWindow : Window
             ? ExpandedControlsHeightDip
             : ExpandedControlsNoPowerHeightDip;
 
+    private double ComputeExpandedContentWidthDip()
+    {
+        var fontExtra = Math.Max(0.0, _currentFontScale - 1.0);
+        var baseW = Math.Ceiling(ExpandedWidthDip * (1.0 + fontExtra * 0.45));
+        if (ExpandedView.Visibility == Visibility.Visible &&
+            _activeTab == IslandTab.Clipboard &&
+            ClipboardTabContent.Visibility == Visibility.Visible)
+        {
+            ClipboardHeaderRow.Measure(new Windows.Foundation.Size(900, 160));
+            if (ClipboardHeaderRow.DesiredSize.Width > 1)
+            {
+                baseW = Math.Max(baseW, Math.Ceiling(ClipboardHeaderRow.DesiredSize.Width) + 34.0);
+            }
+        }
+        return baseW;
+    }
+
+    private double MeasureQuickTilesMinimumHeight(double availableTileGridWidth)
+    {
+        var colW = Math.Max(68.0, (availableTileGridWidth - 14.0) / 3.0);
+        Button[] tiles =
+        {
+            WifiTileButton,
+            BluetoothTileButton,
+            NightLightTileButton,
+            FocusTileButton,
+            MuteTileButton,
+            PowerOrWallpaperTileButton
+        };
+
+        var maxTileH = 0.0;
+        if (ExpandedView.Visibility == Visibility.Visible && ControlsTabContent.Visibility == Visibility.Visible)
+        {
+            foreach (var tile in tiles)
+            {
+                tile.Measure(new Windows.Foundation.Size(colW, 400));
+                maxTileH = Math.Max(maxTileH, tile.DesiredSize.Height);
+            }
+        }
+
+        if (maxTileH <= 1.0)
+        {
+            maxTileH = Math.Max(65.0, 36.0 + ScaleTypographySize(11.0) * 1.45 + ScaleTypographySize(10.0) * 1.45);
+        }
+
+        return Math.Ceiling(maxTileH) * 2.0 + 7.0;
+    }
+
     private void ApplyQuickControlsLayout(IslandSettings settings)
     {
         var showBrightness = settings.ShowQuickControlsBrightness;
         var showPower = settings.ShowQuickControlsPowerModes;
-        var capsuleH = showPower ? QuickCapsuleDefaultHeightDip : QuickCapsuleExpandedHeightDip;
+        var baseCapsuleH = showPower ? QuickCapsuleDefaultHeightDip : QuickCapsuleExpandedHeightDip;
         var volumeW = showBrightness ? QuickCapsulePairWidthDip : QuickCapsuleSoloVolumeWidthDip;
+        var sliderReserve = showBrightness ? QuickCapsulePairWidthDip * 2.0 + 8.0 + 10.0 : volumeW + 10.0;
+        var availTileGridW = Math.Max(200.0, ComputeExpandedContentWidthDip() - 32.0 - sliderReserve);
+        var minTilesH = MeasureQuickTilesMinimumHeight(availTileGridW);
+        var capsuleH = Math.Max(baseCapsuleH, minTilesH);
+
+        _quickTileGridMinHeightDip = capsuleH;
         _quickCapsuleHeightDip = capsuleH;
 
         BrightnessCapsule.Visibility = showBrightness ? Visibility.Visible : Visibility.Collapsed;
@@ -3677,6 +3766,131 @@ public sealed partial class IslandWindow : Window
         }
     }
 
+    private double ComputeExpandedContentHeightDip(IslandSettings settings, double contentW)
+    {
+        var fontExtra = Math.Max(0.0, _currentFontScale - 1.0);
+        var fontScaleFactor = 1.0 + fontExtra * 0.42;
+        var innerW = Math.Max(200.0, contentW - 32.0);
+        var canMeasureExpanded = ExpandedView.Visibility == Visibility.Visible;
+
+        var dockRowH = 28.0;
+        if (canMeasureExpanded)
+        {
+            ExpandedDockRow.Measure(new Windows.Foundation.Size(innerW, 120));
+            if (ExpandedDockRow.DesiredSize.Height > 1)
+            {
+                dockRowH = Math.Ceiling(ExpandedDockRow.DesiredSize.Height);
+            }
+        }
+        var chromeOverhead = 22.0 + dockRowH + 8.0;
+
+        switch (_activeTab)
+        {
+            case IslandTab.Controls:
+            {
+                ApplyQuickControlsLayout(settings);
+                var baseH = GetControlsTabHeightDip(settings);
+                if (canMeasureExpanded && ControlsTabContent.Visibility == Visibility.Visible)
+                {
+                    ControlsTabContent.Measure(new Windows.Foundation.Size(innerW, 1200));
+                    if (ControlsTabContent.DesiredSize.Height > 1)
+                    {
+                        return Math.Max(baseH, chromeOverhead + Math.Ceiling(ControlsTabContent.DesiredSize.Height) + 6.0);
+                    }
+                }
+                var estPowerH = settings.ShowQuickControlsPowerModes ? 45.0 * fontScaleFactor : 0.0;
+                return Math.Max(baseH, chromeOverhead + _quickTileGridMinHeightDip + estPowerH + 6.0);
+            }
+
+            case IslandTab.Calls:
+            {
+                var baseH = _isCameraMirrorOpen ? ExpandedCallsCameraHeightDip : ExpandedCallsHeightDip;
+                if (canMeasureExpanded && CallsTabContent.Visibility == Visibility.Visible)
+                {
+                    CallsTabContent.Measure(new Windows.Foundation.Size(innerW, 1200));
+                    if (CallsTabContent.DesiredSize.Height > 1)
+                    {
+                        return Math.Max(baseH, chromeOverhead + Math.Ceiling(CallsTabContent.DesiredSize.Height) + 6.0);
+                    }
+                }
+                return baseH * fontScaleFactor;
+            }
+
+            case IslandTab.Clipboard:
+            {
+                var minViewport = ExpandedClipboardHeightDip - 58.0 - 38.0;
+                if (canMeasureExpanded && ClipboardTabContent.Visibility == Visibility.Visible)
+                {
+                    ClipboardHeaderRow.Measure(new Windows.Foundation.Size(innerW, 200));
+                    var headerH = ClipboardHeaderRow.DesiredSize.Height > 1
+                        ? Math.Ceiling(ClipboardHeaderRow.DesiredSize.Height) + 10.0
+                        : 38.0;
+                    return Math.Max(ExpandedClipboardHeightDip, chromeOverhead + headerH + minViewport);
+                }
+                return ExpandedClipboardHeightDip * fontScaleFactor;
+            }
+
+            case IslandTab.Notifications:
+            {
+                var minViewport = ExpandedNotificationsHeightDip - 58.0 - 28.0;
+                if (canMeasureExpanded && NotificationsTabContent.Visibility == Visibility.Visible)
+                {
+                    NotificationsHeaderRow.Measure(new Windows.Foundation.Size(innerW, 200));
+                    var headerH = NotificationsHeaderRow.DesiredSize.Height > 1
+                        ? Math.Ceiling(NotificationsHeaderRow.DesiredSize.Height) + 8.0
+                        : 28.0;
+                    return Math.Max(ExpandedNotificationsHeightDip * fontScaleFactor, chromeOverhead + headerH + minViewport);
+                }
+                return ExpandedNotificationsHeightDip * fontScaleFactor;
+            }
+
+            case IslandTab.Tools:
+            {
+                var minListH = ExpandedToolsHeightDip - 58.0 - 80.0;
+                if (canMeasureExpanded && ToolsTabContent.Visibility == Visibility.Visible)
+                {
+                    ToolsActionRow.Measure(new Windows.Foundation.Size(innerW, 240));
+                    ToolsHeaderRow.Measure(new Windows.Foundation.Size(innerW, 160));
+                    var topRowsH = Math.Ceiling(ToolsActionRow.DesiredSize.Height) + Math.Ceiling(ToolsHeaderRow.DesiredSize.Height);
+                    if (topRowsH > 1)
+                    {
+                        return Math.Max(ExpandedToolsHeightDip * fontScaleFactor, chromeOverhead + topRowsH + 6.0 + minListH);
+                    }
+                }
+                return ExpandedToolsHeightDip * fontScaleFactor;
+            }
+
+            default:
+            {
+                double mediaCoreH;
+                if (canMeasureExpanded && MediaTabContent.Visibility == Visibility.Visible)
+                {
+                    MediaInfoRow.Measure(new Windows.Foundation.Size(innerW, 300));
+                    WaveformContainer.Measure(new Windows.Foundation.Size(innerW, 120));
+                    MediaVolumeRow.Measure(new Windows.Foundation.Size(innerW, 120));
+                    var sum = Math.Ceiling(MediaInfoRow.DesiredSize.Height)
+                              + Math.Ceiling(WaveformContainer.DesiredSize.Height)
+                              + Math.Ceiling(MediaVolumeRow.DesiredSize.Height);
+                    mediaCoreH = sum > 1
+                        ? chromeOverhead + sum + 8.0
+                        : ExpandedMediaHeightDip * fontScaleFactor;
+                }
+                else
+                {
+                    mediaCoreH = ExpandedMediaHeightDip * fontScaleFactor;
+                }
+
+                if (_isLyricsOpen)
+                {
+                    var minLyricsDrawer = 228.0 * fontScaleFactor;
+                    return Math.Max(ExpandedLyricsHeightDip * fontScaleFactor, mediaCoreH + minLyricsDrawer);
+                }
+
+                return Math.Max(ExpandedMediaHeightDip, mediaCoreH);
+            }
+        }
+    }
+
     private void UpdateTargetGeometry(bool animate)
     {
         var settings = _settingsService.Current;
@@ -3684,81 +3898,99 @@ public sealed partial class IslandWindow : Window
         var fontExtra = Math.Max(0.0, _currentFontScale - 1.0);
         var collapsedWidthGrow = 1.0 + fontExtra * 0.55;
         var collapsedHeightGrow = 1.0 + fontExtra * 0.45;
-        var expandedWidthGrow = 1.0 + fontExtra * 0.32;
-        var expandedHeightGrow = 1.0 + fontExtra * 0.42;
 
-        _expandedStageWidth = ExpandedWidthDip * expandedWidthGrow * scale;
-        _expandedStageHeight = (_activeTab switch
+        if (_isExpanded)
         {
-            IslandTab.Clipboard => ExpandedClipboardHeightDip,
-            IslandTab.Controls => GetControlsTabHeightDip(settings),
-            IslandTab.Calls => _isCameraMirrorOpen ? ExpandedCallsCameraHeightDip : ExpandedCallsHeightDip,
-            IslandTab.Notifications => ExpandedNotificationsHeightDip,
-            IslandTab.Tools => ExpandedToolsHeightDip,
-            _ => _isLyricsOpen ? ExpandedLyricsHeightDip : ExpandedMediaHeightDip
-        }) * expandedHeightGrow * scale;
+            ExpandedView.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            CollapsedView.Visibility = Visibility.Visible;
+        }
 
-        // Always compute the collapsed stage dimensions so CollapsedView stays fixed-width & centered inside StageCanvas.
-        double collapsedW;
-        double collapsedH;
+        _expandedContentWidthDip = ComputeExpandedContentWidthDip();
+        _expandedContentHeightDip = ComputeExpandedContentHeightDip(settings, _expandedContentWidthDip);
+        _expandedStageWidth = _expandedContentWidthDip * scale;
+        _expandedStageHeight = _expandedContentHeightDip * scale;
+
+        // Always compute unscaled collapsed dimensions, then scale cleanly with CollapsedViewScale.
+        double collapsedContentW;
+        double collapsedContentH;
         double collapsedR;
         if (_activeNotification is not null)
         {
-            collapsedW = CollapsedNotificationWidthDip * collapsedWidthGrow * scale;
-            collapsedH = (string.IsNullOrWhiteSpace(_activeNotification.Body) ? CollapsedFlyoutHeightDip : CollapsedNotificationHeightDip) * collapsedHeightGrow * scale;
-            collapsedR = Math.Min(22 * scale, collapsedH / 2.0);
+            collapsedContentW = CollapsedNotificationWidthDip * collapsedWidthGrow;
+            collapsedContentH = (string.IsNullOrWhiteSpace(_activeNotification.Body) ? CollapsedFlyoutHeightDip : CollapsedNotificationHeightDip) * collapsedHeightGrow;
         }
         else if (_activeFlyoutKind.HasValue)
         {
-            collapsedW = CollapsedFlyoutWidthDip * collapsedWidthGrow * scale;
-            collapsedH = CollapsedFlyoutHeightDip * collapsedHeightGrow * scale;
-            collapsedR = collapsedH / 2.0;
+            collapsedContentW = CollapsedFlyoutWidthDip * collapsedWidthGrow;
+            collapsedContentH = CollapsedFlyoutHeightDip * collapsedHeightGrow;
         }
         else if (_isToastVisible)
         {
-            collapsedW = CollapsedToastWidthDip * collapsedWidthGrow * scale;
-            collapsedH = CollapsedHeightDip * collapsedHeightGrow * scale;
-            collapsedR = collapsedH / 2.0;
+            collapsedContentW = CollapsedToastWidthDip * collapsedWidthGrow;
+            collapsedContentH = CollapsedHeightDip * collapsedHeightGrow;
         }
         else if (IsMediaActive || _screenRecorder.IsRecording)
         {
             var mediaPrivacyExtra = (IsMediaActive && settings.ShowPrivacyDots && _privacyStatus.AnyActive)
                 ? (_measuredMediaPrivacyWidth > 0 ? _measuredMediaPrivacyWidth + 24 : 24)
                 : 0;
-            collapsedW = (CollapsedMediaWidthDip * collapsedWidthGrow + mediaPrivacyExtra) * scale;
-            collapsedH = CollapsedHeightDip * collapsedHeightGrow * scale;
-            collapsedR = collapsedH / 2.0;
+            collapsedContentW = CollapsedMediaWidthDip * collapsedWidthGrow + mediaPrivacyExtra;
+            collapsedContentH = CollapsedHeightDip * collapsedHeightGrow;
         }
         else
         {
+            RefreshIdleClockMetrics();
             var hasDots = settings.ShowPrivacyDots && _privacyStatus.AnyActive;
             var privacyExtra = hasDots ? (_measuredIdlePrivacyWidth > 0 ? _measuredIdlePrivacyWidth + 28 : 28) : 0;
             var baseIdleW = hasDots ? CollapsedIdlePrivacyWidthDip : CollapsedIdleWidthDip;
             var minMeasuredW = _measuredIdleTextWidth > 0 ? _measuredIdleTextWidth + 42 + privacyExtra : 0;
             var minMeasuredH = _measuredIdleTextHeight > 0 ? _measuredIdleTextHeight + 14 : 0;
-            collapsedW = Math.Max(baseIdleW * Math.Max(1.0, _currentFontScale), minMeasuredW) * scale;
-            collapsedH = Math.Max(CollapsedIdleHeightDip * collapsedHeightGrow, minMeasuredH) * scale;
-            collapsedR = collapsedH / 2.0;
+            collapsedContentW = Math.Max(baseIdleW * Math.Max(1.0, _currentFontScale), minMeasuredW);
+            collapsedContentH = Math.Max(CollapsedIdleHeightDip * collapsedHeightGrow, minMeasuredH);
         }
 
-        _collapsedStageWidth = collapsedW;
-        _collapsedStageHeight = collapsedH;
+        if (CollapsedView.Visibility == Visibility.Visible)
+        {
+            var prevW = CollapsedView.Width;
+            var prevH = CollapsedView.Height;
+            CollapsedView.Width = double.NaN;
+            CollapsedView.Height = double.NaN;
+            CollapsedView.Measure(new Windows.Foundation.Size(collapsedContentW, 240));
+            var measuredCollapsedH = Math.Ceiling(CollapsedView.DesiredSize.Height);
+            CollapsedView.Width = prevW;
+            CollapsedView.Height = prevH;
+            if (measuredCollapsedH > 1)
+            {
+                collapsedContentH = Math.Max(collapsedContentH, measuredCollapsedH + 2.0);
+            }
+        }
+
+        _collapsedContentWidthDip = collapsedContentW;
+        _collapsedContentHeightDip = collapsedContentH;
+        _collapsedStageWidth = collapsedContentW * scale;
+        _collapsedStageHeight = collapsedContentH * scale;
+        collapsedR = _activeNotification is not null
+            ? Math.Min(22 * scale, _collapsedStageHeight / 2.0)
+            : _collapsedStageHeight / 2.0;
 
         var earDip = GetNotchEarDip(settings);
         _targetEarDip = earDip;
 
         if (_isExpanded)
         {
-            ExpandedView.Width = _expandedStageWidth;
-            ExpandedView.Height = _expandedStageHeight;
+            ExpandedView.Width = _expandedContentWidthDip;
+            ExpandedView.Height = _expandedContentHeightDip;
             _targetWidth = _expandedStageWidth + earDip * 2.0;
             _targetHeight = _expandedStageHeight;
             _targetRadius = 24 * scale;
         }
         else
         {
-            _targetWidth = collapsedW + earDip * 2.0;
-            _targetHeight = collapsedH;
+            _targetWidth = _collapsedStageWidth + earDip * 2.0;
+            _targetHeight = _collapsedStageHeight;
             _targetRadius = collapsedR;
         }
 
@@ -3784,10 +4016,12 @@ public sealed partial class IslandWindow : Window
 
             CollapsedView.Visibility = _isExpanded ? Visibility.Collapsed : Visibility.Visible;
             CollapsedView.Opacity = _isExpanded ? 0.0 : 1.0;
+            CollapsedViewScale.ScaleX = scale;
+            CollapsedViewScale.ScaleY = scale;
             ExpandedView.Visibility = _isExpanded ? Visibility.Visible : Visibility.Collapsed;
             ExpandedView.Opacity = _isExpanded ? 1.0 : 0.0;
-            ExpandedViewScale.ScaleX = 1.0;
-            ExpandedViewScale.ScaleY = 1.0;
+            ExpandedViewScale.ScaleX = scale;
+            ExpandedViewScale.ScaleY = scale;
 
             ApplyCurrentGeometryToWindow();
             SyncRenderLoopState();
@@ -3877,12 +4111,15 @@ public sealed partial class IslandWindow : Window
                 _hostHeightDip = settledHostH;
                 _isGeometryAnimating = false;
 
+                var settleScale = settings.ScalePercent / 100.0;
                 CollapsedView.Visibility = _isExpanded ? Visibility.Collapsed : Visibility.Visible;
                 CollapsedView.Opacity = _isExpanded ? 0.0 : 1.0;
+                CollapsedViewScale.ScaleX = settleScale;
+                CollapsedViewScale.ScaleY = settleScale;
                 ExpandedView.Visibility = _isExpanded ? Visibility.Visible : Visibility.Collapsed;
                 ExpandedView.Opacity = _isExpanded ? 1.0 : 0.0;
-                ExpandedViewScale.ScaleX = 1.0;
-                ExpandedViewScale.ScaleY = 1.0;
+                ExpandedViewScale.ScaleX = settleScale;
+                ExpandedViewScale.ScaleY = settleScale;
 
                 if (_isSlidingOut)
                 {
@@ -3960,19 +4197,22 @@ public sealed partial class IslandWindow : Window
         var innerW = Math.Max(1.0, _animWidth - border.Left - border.Right);
         var innerH = Math.Max(1.0, _animHeight - border.Top - border.Bottom);
 
-        if (_collapsedStageWidth > 0 && _collapsedStageHeight > 0)
+        if (_collapsedContentWidthDip > 0 && _collapsedContentHeightDip > 0)
         {
-            CollapsedView.Width = _collapsedStageWidth;
-            CollapsedView.Height = _collapsedStageHeight;
-            Canvas.SetLeft(CollapsedView, (innerW - _collapsedStageWidth) * 0.5);
-            Canvas.SetTop(CollapsedView, (innerH - _collapsedStageHeight) * 0.5);
+            var scale = settings.ScalePercent / 100.0;
+            CollapsedView.Width = _collapsedContentWidthDip;
+            CollapsedView.Height = _collapsedContentHeightDip;
+            CollapsedViewScale.ScaleX = scale;
+            CollapsedViewScale.ScaleY = scale;
+            Canvas.SetLeft(CollapsedView, (innerW - _collapsedContentWidthDip) * 0.5);
+            Canvas.SetTop(CollapsedView, (innerH - _collapsedContentHeightDip) * 0.5);
         }
 
-        if (_expandedStageWidth > 0 && _expandedStageHeight > 0)
+        if (_expandedContentWidthDip > 0 && _expandedContentHeightDip > 0)
         {
-            ExpandedView.Width = _expandedStageWidth;
-            ExpandedView.Height = _expandedStageHeight;
-            Canvas.SetLeft(ExpandedView, (innerW - _expandedStageWidth) * 0.5);
+            ExpandedView.Width = _expandedContentWidthDip;
+            ExpandedView.Height = _expandedContentHeightDip;
+            Canvas.SetLeft(ExpandedView, (innerW - _expandedContentWidthDip) * 0.5);
             Canvas.SetTop(ExpandedView, 0.0);
         }
 
@@ -4024,38 +4264,43 @@ public sealed partial class IslandWindow : Window
         var scale = settings.ScalePercent / 100.0;
         var fontExtra = Math.Max(0.0, _currentFontScale - 1.0);
         var collapsedWidthGrow = 1.0 + fontExtra * 0.55;
-        var expandedWidthGrow = 1.0 + fontExtra * 0.32;
+        var expandedWidthGrow = 1.0 + fontExtra * 0.45;
         var expandedHeightGrow = 1.0 + fontExtra * 0.42;
 
         var notchEarAllowance = NotchShapeGeometry.DefaultEarDip * 2.0 * scale;
         var maxPillW = Math.Max(
-            ExpandedWidthDip * expandedWidthGrow,
-            Math.Max(CollapsedNotificationWidthDip * collapsedWidthGrow, _measuredIdleTextWidth + 32)) * scale + notchEarAllowance;
-        var maxStageH = Math.Ceiling(ExpandedLyricsHeightDip * expandedHeightGrow * scale);
+            Math.Max(_expandedContentWidthDip, ExpandedWidthDip * expandedWidthGrow),
+            Math.Max(CollapsedNotificationWidthDip * collapsedWidthGrow, _measuredIdleTextWidth + 48)) * scale + notchEarAllowance;
+        var maxStageH = Math.Ceiling(
+            Math.Max(_expandedContentHeightDip * scale, ExpandedLyricsHeightDip * expandedHeightGrow * scale));
         var normalTop = GetNormalTopOffsetDip(settings);
 
-        var envW = Math.Ceiling((maxPillW + 16.0) * 0.5) * 2.0;
-        var envH = Math.Ceiling(normalTop + maxStageH + 16.0);
+        var envW = Math.Ceiling((maxPillW + 24.0) * 0.5) * 2.0;
+        var envH = Math.Ceiling(normalTop + maxStageH + 24.0);
         return (envW, envH);
     }
 
     private void SyncExpandCrossfadeVisuals()
     {
+        var scale = _settingsService.Current.ScalePercent / 100.0;
+        CollapsedViewScale.ScaleX = scale;
+        CollapsedViewScale.ScaleY = scale;
+
         if (CollapsedView.Visibility != Visibility.Visible)
         {
             ExpandedView.Opacity = 1.0;
-            ExpandedViewScale.ScaleX = 1.0;
-            ExpandedViewScale.ScaleY = 1.0;
+            ExpandedViewScale.ScaleX = scale;
+            ExpandedViewScale.ScaleY = scale;
             return;
         }
 
-        var heightSpan = Math.Max(1.0, _expandedStageHeight - CollapsedHeightDip);
-        var expandProgress = Math.Clamp((_animHeight - CollapsedHeightDip) / heightSpan, 0.0, 1.0);
+        var heightSpan = Math.Max(1.0, _expandedStageHeight - CollapsedHeightDip * scale);
+        var expandProgress = Math.Clamp((_animHeight - CollapsedHeightDip * scale) / heightSpan, 0.0, 1.0);
         CollapsedView.Opacity = Math.Clamp(1.0 - expandProgress * 2.8, 0.0, 1.0);
 
         var expandedFade = Math.Clamp((expandProgress - 0.14) / 0.72, 0.0, 1.0);
         ExpandedView.Opacity = expandedFade;
-        var contentScale = 0.92 + (0.08 * expandedFade);
+        var contentScale = scale * (0.92 + (0.08 * expandedFade));
         ExpandedViewScale.ScaleX = contentScale;
         ExpandedViewScale.ScaleY = contentScale;
     }

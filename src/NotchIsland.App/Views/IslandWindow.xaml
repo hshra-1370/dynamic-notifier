@@ -89,7 +89,7 @@
             HorizontalAlignment="Center"
             VerticalAlignment="Top"
             Background="#24080A10"
-            BorderBrush="#38FFFFFF"
+            BorderBrush="{x:Null}"
             BorderThickness="0"
             CornerRadius="17"
             PointerEntered="RootCanvas_PointerEntered"
@@ -129,16 +129,13 @@
                     IsHitTestVisible="False"
                     Visibility="Collapsed" />
 
-                <!-- PureBlack curved S-notch border hairline -->
+                <!-- Borderless mode keeps NotchStrokePath collapsed; geometry retained for pure-black outline option if ever needed -->
                 <Path
                     x:Name="NotchStrokePath"
                     HorizontalAlignment="Left"
                     VerticalAlignment="Top"
                     Stretch="None"
-                    StrokeThickness="1"
-                    StrokeStartLineCap="Round"
-                    StrokeEndLineCap="Round"
-                    StrokeLineJoin="Round"
+                    StrokeThickness="0"
                     IsHitTestVisible="False"
                     Visibility="Collapsed" />
 
@@ -147,7 +144,11 @@
                 <Grid
                     x:Name="CollapsedView"
                     Padding="12,4"
+                    RenderTransformOrigin="0.5,0.5"
                     Visibility="Visible">
+                    <Grid.RenderTransform>
+                        <ScaleTransform x:Name="CollapsedViewScale" ScaleX="1" ScaleY="1" />
+                    </Grid.RenderTransform>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
@@ -383,7 +384,7 @@
                     </Grid.RowDefinitions>
 
                     <!-- Top Centered Minimal Icon Dock + Isolated Theme Pill -->
-                    <Grid Grid.Row="0" Height="28" Margin="0,0,0,8">
+                    <Grid x:Name="ExpandedDockRow" Grid.Row="0" MinHeight="28" Margin="0,0,0,8">
                         <StackPanel
                             Orientation="Horizontal"
                             Spacing="2"
@@ -562,7 +563,7 @@
                         </Grid.RowDefinitions>
 
                         <!-- Media Info + Borderless Transport Row -->
-                        <Grid Grid.Row="0" Margin="0,2,0,10">
+                        <Grid x:Name="MediaInfoRow" Grid.Row="0" Margin="0,2,0,10">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
@@ -758,7 +759,7 @@
                         </Grid>
 
                         <!-- Timestamps & Centered Inline Volume Bar -->
-                        <Grid Grid.Row="2" Margin="0,0,0,2">
+                        <Grid x:Name="MediaVolumeRow" Grid.Row="2" Margin="0,0,0,2">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
@@ -924,7 +925,7 @@
                         </Grid.RowDefinitions>
 
                         <!-- Filter Pills + Clear -->
-                        <Grid Grid.Row="0" Margin="0,0,0,10">
+                        <Grid x:Name="ClipboardHeaderRow" Grid.Row="0" Margin="0,0,0,10">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
@@ -1335,8 +1336,8 @@
                             x:Name="PowerModeControlBorder"
                             Grid.Row="1"
                             Margin="0,9,0,0"
-                            Padding="3"
-                            Height="36"
+                            Padding="3,4"
+                            MinHeight="36"
                             CornerRadius="16"
                             Background="#280C101A"
                             BorderBrush="{StaticResource GlassCapsuleRimBrush}"
@@ -1554,7 +1555,7 @@
                             <RowDefinition Height="*" />
                         </Grid.RowDefinitions>
 
-                        <Grid Grid.Row="0" Margin="0,0,0,8">
+                        <Grid x:Name="NotificationsHeaderRow" Grid.Row="0" Margin="0,0,0,8">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
@@ -1614,7 +1615,7 @@
                         </Grid.RowDefinitions>
 
                         <!-- Quick Screen & Color Tools -->
-                        <Grid Grid.Row="0" ColumnSpacing="6" Margin="0,0,0,10">
+                        <Grid x:Name="ToolsActionRow" Grid.Row="0" ColumnSpacing="6" Margin="0,0,0,10">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="*" />
@@ -1699,7 +1700,7 @@
                         </Grid>
 
                         <!-- Agents & Localhost Endpoint Header -->
-                        <Grid Grid.Row="1" Margin="0,0,0,7">
+                        <Grid x:Name="ToolsHeaderRow" Grid.Row="1" Margin="0,0,0,7">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
