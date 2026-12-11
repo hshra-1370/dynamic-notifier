@@ -111,7 +111,8 @@ public sealed class ScreenRecorderService : IDisposable
                     var timestamp = sw.Elapsed;
                     nextFrameAt = timestamp + frameInterval;
 
-                    var pixels = ScreenCaptureService.CaptureRegionRawBgra(leftPx, topPx, evenWidth, evenHeight);
+                    // MediaTranscoder treats raw Bgra8 MediaStreamSample buffers as bottom-up DIB scanlines.
+                    var pixels = ScreenCaptureService.CaptureRegionRawBgra(leftPx, topPx, evenWidth, evenHeight, topDown: false);
                     if (pixels is null)
                     {
                         args.Request.Sample = null;

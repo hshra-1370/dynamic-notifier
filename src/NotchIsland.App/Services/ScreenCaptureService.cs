@@ -40,7 +40,7 @@ public sealed class ScreenCaptureService
         return (x, y, Math.Max(2, w), Math.Max(2, h));
     }
 
-    public static byte[]? CaptureRegionRawBgra(int leftPx, int topPx, int widthPx, int heightPx)
+    public static byte[]? CaptureRegionRawBgra(int leftPx, int topPx, int widthPx, int heightPx, bool topDown = true)
     {
         if (widthPx <= 0 || heightPx <= 0)
         {
@@ -71,7 +71,8 @@ public sealed class ScreenCaptureService
                 {
                     biSize = (uint)Marshal.SizeOf<Win32Native.BITMAPINFOHEADER>(),
                     biWidth = widthPx,
-                    biHeight = -heightPx, // Negative height = top-down BGRA32 layout
+                    // Negative height produces top-down BGRA32 for WPF/PNG; positive height produces bottom-up DIB scanlines expected by Media Foundation uncompressed Bgra8.
+                    biHeight = topDown ? -heightPx : heightPx,
                     biPlanes = 1,
                     biBitCount = 32,
                     biCompression = Win32Native.BI_RGB,
