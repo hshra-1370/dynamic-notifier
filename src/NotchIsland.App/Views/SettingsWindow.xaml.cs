@@ -495,9 +495,6 @@ public sealed partial class SettingsWindow : Window
                         case nameof(IslandSettings.EnableVideoWallpaper):
                             s.EnableVideoWallpaper = prop.Value.GetBoolean();
                             break;
-                        case nameof(IslandSettings.PauseWallpaperWhenCovered):
-                            s.PauseWallpaperWhenCovered = prop.Value.GetBoolean();
-                            break;
                         case nameof(IslandSettings.MuteVideoWallpaper):
                             s.MuteVideoWallpaper = prop.Value.GetBoolean();
                             break;

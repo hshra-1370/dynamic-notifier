@@ -485,6 +485,21 @@ public sealed partial class WallpaperWindow : Window
             // Very short clips (<450ms) loop natively on slot 0 without dual seek racing.
             player.IsLoopingEnabled = true;
             _loopTimer.Stop();
+            if (_isPlaying && player.PlaybackSession.PlaybackState != MediaPlaybackState.Playing)
+            {
+                player.IsMuted = _muteAudio;
+                player.Play();
+            }
+            return;
+        }
+
+        if (slot == _activeSlot && _isPlaying)
+        {
+            if (player.PlaybackSession.PlaybackState != MediaPlaybackState.Playing)
+            {
+                player.IsMuted = _muteAudio;
+                player.Play();
+            }
             return;
         }
 

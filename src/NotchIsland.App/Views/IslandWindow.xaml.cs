@@ -702,7 +702,6 @@ public sealed partial class IslandWindow : Window
     private static bool DidWallpaperSettingsChange(IslandSettings prev, IslandSettings next) =>
         prev.EnableVideoWallpaper != next.EnableVideoWallpaper ||
         !string.Equals(prev.VideoWallpaperPath, next.VideoWallpaperPath, StringComparison.Ordinal) ||
-        prev.PauseWallpaperWhenCovered != next.PauseWallpaperWhenCovered ||
         prev.MuteVideoWallpaper != next.MuteVideoWallpaper ||
         prev.WallpaperGrayscale != next.WallpaperGrayscale ||
         Math.Abs(prev.WallpaperSaturationPercent - next.WallpaperSaturationPercent) >= 0.01 ||
@@ -3603,24 +3602,16 @@ public sealed partial class IslandWindow : Window
         var isDesktopVisible = true;
         var isCursorAtTopEdge = false;
 
-        var needDesktopVisibility =
-            (settings.ShowOnlyOnDesktop && !_isManuallyHidden) ||
-            (settings.EnableVideoWallpaper && settings.PauseWallpaperWhenCovered && _wallpaperWindow is not null);
-
-        if (needDesktopVisibility)
+        if (settings.ShowOnlyOnDesktop && !_isManuallyHidden)
         {
             isDesktopVisible = DesktopVisibilityDetector.IsDesktopVisibleOnWindowMonitor(hwnd);
-            if (settings.ShowOnlyOnDesktop && !_isManuallyHidden && !isDesktopVisible)
+            if (!isDesktopVisible)
             {
                 isCursorAtTopEdge = DesktopVisibilityDetector.IsCursorAtTopEdgeZone(hwnd);
             }
         }
 
-        if (_wallpaperWindow is not null)
-        {
-            var shouldPlayWallpaper = !settings.PauseWallpaperWhenCovered || isDesktopVisible;
-            _wallpaperWindow.SetPlaybackActive(shouldPlayWallpaper);
-        }
+        _wallpaperWindow?.SetPlaybackActive(true);
 
         var isCursorInsideWindow = false;
         if (!_isHidden && !_isSlidingOut && Win32Native.GetCursorPos(out var cursorPt) && TryGetVisiblePillScreenRect(hwnd, out var winRect))
@@ -5026,12 +5017,10 @@ public sealed partial class IslandWindow : Window
 
         var hwnd = IslandWindowInterop.GetHwnd(this);
         _wallpaperWindow ??= new WallpaperWindow(hwnd);
-        var desktopVisible = !settings.PauseWallpaperWhenCovered ||
-                             DesktopVisibilityDetector.IsDesktopVisibleOnWindowMonitor(hwnd);
         _wallpaperWindow.ApplySettingsAndPlay(
             settings.VideoWallpaperPath,
             settings.MuteVideoWallpaper,
-            desktopVisible,
+            shouldPlay: true,
             settings.WallpaperGrayscale,
             settings.WallpaperSaturationPercent,
             settings.WallpaperRedPercent,
