@@ -44,7 +44,7 @@
 - **Desktop-Friendly Configurable Layout**: Inside **Settings -> Flyouts & Privacy -> Control Center (Quick Controls)**, you can individually hide the **Brightness Slider** (avoids unused `N/A` on external desktop monitors) and/or **Power Mode Bar**—and the Volume capsule & quick toggle tiles automatically expand horizontally and vertically into the reclaimed space.
 
 ### 7. Live HDR / 10-Bit Video Wallpaper with Real-Time Color Grading
-- Borderless background desktop video host (`WallpaperWindow` + `DesktopWallpaperHost` + `DesktopVisibilityDetector`) that plays local MP4/MKV videos behind desktop icons only when the desktop is visible (pausing automatically when apps or fullscreen windows cover the desktop).
+- Borderless background desktop video host (`WallpaperWindow` + `DesktopWallpaperHost`) that plays local MP4/MKV videos continuously behind desktop icons, even when other windows are open in the foreground.
 - Supports real-time color grading right inside Settings: **Hue (`-180°..+180°`)**, **Grayscale**, **Saturation**, **Brightness**, **Contrast**, and **Red / Green / Blue** channel levels, plus one-click presets.
 
 ### 8. AI Coding Agents Monitor, Capture Tools & Localhost CLI/HTTP API
