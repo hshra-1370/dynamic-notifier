@@ -1,0 +1,22 @@
+# Build & publish outputs
+bin/
+obj/
+dist/
+TestResults/
+*.user
+*.suo
+*.vs/
+.vs/
+*.log
+*.pdb
+*.tmp
+
+# Node / Vite build artifacts
+src/NotchIsland.SettingsWeb/node_modules/
+src/NotchIsland.SettingsWeb/tsconfig.tsbuildinfo
+src/NotchIsland.SettingsWeb/.vite/
+
+# Local installer / preview / IDE files
+.notchisland-manifest.txt
+.dynamicnotifier-manifest.txt
+previews/
