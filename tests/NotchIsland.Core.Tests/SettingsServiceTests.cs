@@ -43,7 +43,6 @@ public sealed class SettingsServiceTests : IDisposable
             s.AnimationSpeedMultiplier = 1.6;
             s.EnableVideoWallpaper = true;
             s.VideoWallpaperPath = @"C:\Videos\loop_hdr.mp4";
-            s.PauseWallpaperWhenCovered = true;
             s.MuteVideoWallpaper = false;
             s.Hotkeys[HotkeyAction.ToggleIsland] = "Ctrl+Shift+N";
         });
@@ -72,7 +71,6 @@ public sealed class SettingsServiceTests : IDisposable
         Assert.Equal(1.6, reloaded.AnimationSpeedMultiplier);
         Assert.True(reloaded.EnableVideoWallpaper);
         Assert.Equal(@"C:\Videos\loop_hdr.mp4", reloaded.VideoWallpaperPath);
-        Assert.True(reloaded.PauseWallpaperWhenCovered);
         Assert.False(reloaded.MuteVideoWallpaper);
         Assert.Equal("Ctrl+Shift+N", reloaded.Hotkeys[HotkeyAction.ToggleIsland]);
         Assert.Equal(6, reloaded.Hotkeys.Count);
@@ -150,6 +148,23 @@ public sealed class SettingsServiceTests : IDisposable
         Assert.True(service.Current.ShowSystemNotifications);
         Assert.True(service.Current.SuppressDefaultNotificationBanners);
         Assert.Equal(5, service.Current.TopEdgeRevealSeconds);
+    }
+
+    [Fact]
+    public void LoadFromDisk_LegacyPauseWallpaperProperty_IsIgnoredCleanly()
+    {
+        File.WriteAllText(_settingsFile, """
+            {
+              "SettingsSchemaVersion": 1,
+              "EnableVideoWallpaper": true,
+              "VideoWallpaperPath": "C:\\Videos\\loop_hdr.mp4",
+              "PauseWallpaperWhenCovered": true
+            }
+            """);
+
+        var service = new SettingsService(_settingsFile);
+        Assert.True(service.Current.EnableVideoWallpaper);
+        Assert.Equal(@"C:\Videos\loop_hdr.mp4", service.Current.VideoWallpaperPath);
     }
 
     public void Dispose()

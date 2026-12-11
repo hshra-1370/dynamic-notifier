@@ -63,7 +63,6 @@ public sealed class IslandSettings
     public bool MonitorAiAgents { get; set; } = true;
     public bool EnableVideoWallpaper { get; set; } = false;
     public string VideoWallpaperPath { get; set; } = string.Empty;
-    public bool PauseWallpaperWhenCovered { get; set; } = true;
     public bool MuteVideoWallpaper { get; set; } = true;
     public bool WallpaperGrayscale { get; set; } = false;
     public double WallpaperHueDegrees { get; set; } = 0.0;
@@ -114,7 +113,6 @@ public sealed class IslandSettings
             MonitorAiAgents = MonitorAiAgents,
             EnableVideoWallpaper = EnableVideoWallpaper,
             VideoWallpaperPath = VideoWallpaperPath,
-            PauseWallpaperWhenCovered = PauseWallpaperWhenCovered,
             MuteVideoWallpaper = MuteVideoWallpaper,
             WallpaperGrayscale = WallpaperGrayscale,
             WallpaperHueDegrees = WallpaperHueDegrees,
