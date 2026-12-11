@@ -40,7 +40,6 @@ export interface IslandSettingsDto {
   MonitorAiAgents: boolean;
   EnableVideoWallpaper: boolean;
   VideoWallpaperPath: string;
-  PauseWallpaperWhenCovered: boolean;
   MuteVideoWallpaper: boolean;
   WallpaperGrayscale: boolean;
   WallpaperHueDegrees: number;

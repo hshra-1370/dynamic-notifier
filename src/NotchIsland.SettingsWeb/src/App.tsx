@@ -63,7 +63,6 @@ const DEFAULT_SETTINGS: IslandSettingsDto = {
   MonitorAiAgents: true,
   EnableVideoWallpaper: false,
   VideoWallpaperPath: "",
-  PauseWallpaperWhenCovered: true,
   MuteVideoWallpaper: true,
   WallpaperGrayscale: false,
   WallpaperHueDegrees: 0,
@@ -1023,28 +1022,12 @@ export default function App() {
                       <div className="setting-copy">
                         <div className="setting-title">Live Desktop Wallpaper (HDR / 10-bit)</div>
                         <div className="setting-desc">
-                          Play local video behind desktop icons with seamless loop.
+                          Play local video continuously behind desktop icons with seamless loop.
                         </div>
                       </div>
                       <Switch
                         checked={settings.EnableVideoWallpaper}
                         onCheckedChange={(on) => patchSettings({ EnableVideoWallpaper: on })}
-                      />
-                    </div>
-
-                    <div className="setting-row">
-                      <div className="setting-copy">
-                        <div className="setting-title">Desktop-Only Playback</div>
-                        <div className="setting-desc">
-                          Pause automatically whenever other windows cover your desktop.
-                        </div>
-                      </div>
-                      <Switch
-                        checked={settings.PauseWallpaperWhenCovered}
-                        disabled={!settings.EnableVideoWallpaper}
-                        onCheckedChange={(on) =>
-                          patchSettings({ PauseWallpaperWhenCovered: on })
-                        }
                       />
                     </div>
 
