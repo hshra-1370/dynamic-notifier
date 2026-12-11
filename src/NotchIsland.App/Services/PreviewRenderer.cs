@@ -165,6 +165,47 @@ internal static class PreviewRenderer
                 isNotch: false,
                 isGlass: true);
 
+            // 2b. Expanded Now Playing with small font (10px) + 95% scale (regression check for Volume visibility)
+            settingsService.Update(s =>
+            {
+                s.FontSize = 10.0;
+                s.ScalePercent = 95;
+            });
+            await islandWindow.SetPreviewStateAsync(
+                track, lyrics, expanded: true, lyricsOpen: false,
+                IslandShape.Notch, IslandTheme.LiquidGlass);
+            await Task.Delay(200);
+            await CaptureOverWallpaperAsync(
+                islandWindow.GetPreviewElement(),
+                Path.Combine(outputDir, "02b-media-small-font.png"),
+                isNotch: true,
+                isGlass: true);
+
+            // 2c. Expanded Now Playing with large Tahoma font (22px) + 95% scale
+            settingsService.Update(s =>
+            {
+                s.FontFamily = "Tahoma";
+                s.FontSize = 22.0;
+                s.ScalePercent = 95;
+            });
+            await islandWindow.SetPreviewStateAsync(
+                track, lyrics, expanded: true, lyricsOpen: false,
+                IslandShape.Island, IslandTheme.LiquidGlass);
+            await Task.Delay(200);
+            await CaptureOverWallpaperAsync(
+                islandWindow.GetPreviewElement(),
+                Path.Combine(outputDir, "02c-media-large-font.png"),
+                isNotch: false,
+                isGlass: true);
+
+            // Reset typography before continuing remaining previews
+            settingsService.Update(s =>
+            {
+                s.FontFamily = IslandSettings.DefaultFontFamily;
+                s.FontSize = IslandSettings.DefaultFontSize;
+                s.ScalePercent = 100;
+            });
+
             // 3. Expanded Floating Island + LRCLIB Synced Lyrics
             await islandWindow.SetPreviewStateAsync(
                 track, lyrics, expanded: true, lyricsOpen: true,
@@ -265,10 +306,32 @@ internal static class PreviewRenderer
                 Path.Combine(outputDir, "07b-controls-desktop.png"),
                 isNotch: false,
                 isGlass: true);
+
+            // 6c. Quick Controls with large font (22px Tahoma) verifying no tile overflow
             settingsService.Update(s =>
             {
                 s.ShowQuickControlsBrightness = true;
                 s.ShowQuickControlsPowerModes = true;
+                s.FontFamily = "Tahoma";
+                s.FontSize = 22.0;
+                s.ScalePercent = 95;
+            });
+            await islandWindow.SetPreviewStateAsync(
+                track, lyrics, expanded: true, lyricsOpen: false,
+                IslandShape.Island, IslandTheme.LiquidGlass,
+                tab: IslandTab.Controls,
+                batteryOverride: BatteryStatusInfo.Unavailable);
+            await Task.Delay(200);
+            await CaptureOverWallpaperAsync(
+                islandWindow.GetPreviewElement(),
+                Path.Combine(outputDir, "07c-controls-large-font.png"),
+                isNotch: false,
+                isGlass: true);
+            settingsService.Update(s =>
+            {
+                s.FontFamily = IslandSettings.DefaultFontFamily;
+                s.FontSize = IslandSettings.DefaultFontSize;
+                s.ScalePercent = 100;
             });
 
             // 7. Phase 2: Calls & Privacy Tab (Liquid Glass)
