@@ -67,6 +67,7 @@ public sealed partial class IslandWindow : Window
     private readonly CameraMirrorService _cameraMirror;
     private readonly VolumeKeyHook _volumeKeyHook;
     private readonly WindowsNotificationService _notificationService;
+    private readonly ExternalOverlayNotificationService _externalNotificationService;
     private readonly SystemOverlaySuppressor _overlaySuppressor = new();
     private readonly StatusBoardService _statusBoard = new();
     private readonly LocalStatusHttpServer _localServer;
@@ -198,6 +199,8 @@ public sealed partial class IslandWindow : Window
     private readonly NotchShapeGeometry.XamlNotchPathHolder _notchStrokePath = new(isClosed: false);
     private bool _lastRgnIsFull = true;
     private Win32Native.RECT _lastRgnRect;
+    private IntPtr _lastObscuringHwnd;
+    private DateTimeOffset _lastTopmostPromoteAt = DateTimeOffset.MinValue;
 
     private int _batteryPollCounter;
 
@@ -253,6 +256,7 @@ public sealed partial class IslandWindow : Window
         _batteryService = batteryService;
         _privacyService = privacyService;
         _notificationService = notificationService ?? new WindowsNotificationService();
+        _externalNotificationService = new ExternalOverlayNotificationService(_notificationService);
         _localServer = new LocalStatusHttpServer(_statusBoard);
         _agentMonitor = new AiAgentMonitorService(_statusBoard);
         _enableSystemIntegration = enableSystemIntegration;
@@ -290,6 +294,7 @@ public sealed partial class IslandWindow : Window
         _notificationService.HistoryChanged += OnNotificationsHistoryChanged;
         _notificationService.DatabaseActivityDetected += OnNotificationDatabaseActivity;
         _overlaySuppressor.ToastBannerSuppressed += (_, _) => _notificationService.TriggerImmediateCheck();
+        _overlaySuppressor.ExternalNotificationOverlayDetected += OnExternalNotificationOverlayDetected;
         _statusBoard.Changed += OnStatusBoardChanged;
         _statusBoard.ItemUpserted += OnStatusBoardItemUpserted;
         _screenRecorder.ElapsedUpdated += OnRecordingElapsedUpdated;
@@ -400,9 +405,13 @@ public sealed partial class IslandWindow : Window
         _coreAudioService.Initialize();
         _volumeKeyHook.SetEnabled(settings.SuppressNativeVolumeFlyout);
         _notificationService.SetEnabled(settings.ShowSystemNotifications);
+        _externalNotificationService.Configure(
+            settings.RedirectExternalNotificationPopups,
+            settings.ShowSystemNotifications);
         _overlaySuppressor.Configure(
             settings.SuppressNativeVolumeFlyout,
-            settings.SuppressDefaultNotificationBanners);
+            settings.SuppressDefaultNotificationBanners,
+            settings.RedirectExternalNotificationPopups);
         _localServer.Configure(settings.EnableLocalServer, settings.LocalServerPort);
         _agentMonitor.SetEnabled(settings.MonitorAiAgents);
         UpdateLocalEndpointUi(settings);
@@ -458,6 +467,10 @@ public sealed partial class IslandWindow : Window
         _hotkeyManager.DisplayMetricsChanged += (_, _) => _dispatcher.TryEnqueue(() =>
         {
             SyncImmediateWindowGeometry();
+            if (!_isHidden)
+            {
+                IslandWindowInterop.EnsureTopmost(this);
+            }
             _wallpaperWindow?.Reposition();
         });
         _hotkeyManager.WakeRequested += (_, _) => _dispatcher.TryEnqueue(OpenSettingsWindow);
@@ -570,7 +583,8 @@ public sealed partial class IslandWindow : Window
             _toastSuppressSweepTimer.Interval = TimeSpan.FromMilliseconds(75);
             _toastSuppressSweepTimer.Tick += (_, _) =>
             {
-                if (_settingsService.Current.SuppressDefaultNotificationBanners)
+                if (_settingsService.Current.SuppressDefaultNotificationBanners ||
+                    _settingsService.Current.RedirectExternalNotificationPopups)
                 {
                     _overlaySuppressor.ScanAndSuppressVisibleOverlays();
                 }
@@ -623,12 +637,23 @@ public sealed partial class IslandWindow : Window
                 }
 
                 if (prev is null ||
+                    prev.RedirectExternalNotificationPopups != updated.RedirectExternalNotificationPopups ||
+                    prev.ShowSystemNotifications != updated.ShowSystemNotifications)
+                {
+                    _externalNotificationService.Configure(
+                        updated.RedirectExternalNotificationPopups,
+                        updated.ShowSystemNotifications);
+                }
+
+                if (prev is null ||
                     prev.SuppressNativeVolumeFlyout != updated.SuppressNativeVolumeFlyout ||
-                    prev.SuppressDefaultNotificationBanners != updated.SuppressDefaultNotificationBanners)
+                    prev.SuppressDefaultNotificationBanners != updated.SuppressDefaultNotificationBanners ||
+                    prev.RedirectExternalNotificationPopups != updated.RedirectExternalNotificationPopups)
                 {
                     _overlaySuppressor.Configure(
                         updated.SuppressNativeVolumeFlyout,
-                        updated.SuppressDefaultNotificationBanners);
+                        updated.SuppressDefaultNotificationBanners,
+                        updated.RedirectExternalNotificationPopups);
                 }
 
                 if (prev is null ||
@@ -2489,6 +2514,16 @@ public sealed partial class IslandWindow : Window
         }
     }
 
+    private void OnExternalNotificationOverlayDetected(object? sender, IntPtr hwnd)
+    {
+        if (!_enableSystemIntegration || !_settingsService.Current.RedirectExternalNotificationPopups)
+        {
+            return;
+        }
+
+        _externalNotificationService.NotifyOverlayDetected(hwnd);
+    }
+
     private void OnNotificationDatabaseActivity(object? sender, EventArgs e)
     {
         if (!_enableSystemIntegration || !_settingsService.Current.SuppressDefaultNotificationBanners)
@@ -2508,7 +2543,9 @@ public sealed partial class IslandWindow : Window
     {
         _dispatcher.TryEnqueue(() =>
         {
-            if (_enableSystemIntegration && _settingsService.Current.SuppressDefaultNotificationBanners)
+            if (_enableSystemIntegration &&
+                (_settingsService.Current.SuppressDefaultNotificationBanners ||
+                 _settingsService.Current.RedirectExternalNotificationPopups))
             {
                 _overlaySuppressor.ScanAndSuppressVisibleOverlays();
                 _toastSuppressSweepsRemaining = 4;
@@ -2557,11 +2594,13 @@ public sealed partial class IslandWindow : Window
         _isToastVisible = false;
         _activeNotification = item;
 
+        var (glyph, accent) = GetNotificationVisual(item);
+
         IdleOnlyClockContainer.Visibility = Visibility.Collapsed;
         CollapsedArtBorder.Visibility = Visibility.Visible;
         CollapsedArtImage.Visibility = Visibility.Collapsed;
-        CollapsedIdleGlyph.Glyph = "\uEA8F";
-        CollapsedIdleGlyph.Foreground = new SolidColorBrush(Color.FromArgb(255, 96, 165, 250));
+        CollapsedIdleGlyph.Glyph = glyph;
+        CollapsedIdleGlyph.Foreground = new SolidColorBrush(accent);
         CollapsedIdleGlyph.Visibility = Visibility.Visible;
 
         CollapsedCenterStack.Visibility = Visibility.Visible;
@@ -2608,8 +2647,52 @@ public sealed partial class IslandWindow : Window
         }
     }
 
+    private static (string Glyph, Color Accent) GetNotificationVisual(SystemNotificationItem item)
+    {
+        if (item.AppId.StartsWith("sheed.", StringComparison.OrdinalIgnoreCase))
+        {
+            var isWarning =
+                item.Title.Contains("آلودگی", StringComparison.OrdinalIgnoreCase) ||
+                item.Title.Contains("مسدود", StringComparison.OrdinalIgnoreCase) ||
+                item.Title.Contains("خطا", StringComparison.OrdinalIgnoreCase);
+
+            var color = isWarning
+                ? Color.FromArgb(255, 251, 191, 36)
+                : Color.FromArgb(255, 52, 211, 153);
+            return ("\uEA18", color);
+        }
+
+        return ("\uEA8F", Color.FromArgb(255, 96, 165, 250));
+    }
+
+    private static void TryOpenNotificationSourceApp(SystemNotificationItem item)
+    {
+        if (!item.AppId.StartsWith("sheed.", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var exePath = item.AppId.Equals("sheed.store", StringComparison.OrdinalIgnoreCase)
+            ? @"C:\Program Files (x86)\SheedSoft\SheedStore\SheedStore.exe"
+            : @"C:\Program Files (x86)\SheedSoft\Antivirus\SheedAntivirus.exe";
+
+        if (!File.Exists(exePath))
+        {
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(exePath) { UseShellExecute = true });
+        }
+        catch
+        {
+        }
+    }
+
     private UIElement CreateNotificationCard(SystemNotificationItem item)
     {
+        var (glyph, accent) = GetNotificationVisual(item);
         var row = new Grid { ColumnSpacing = 10 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -2619,14 +2702,14 @@ public sealed partial class IslandWindow : Window
             Width = 32,
             Height = 32,
             CornerRadius = new CornerRadius(9),
-            Background = new SolidColorBrush(Color.FromArgb(38, 96, 165, 250)),
+            Background = new SolidColorBrush(Color.FromArgb(38, accent.R, accent.G, accent.B)),
             VerticalAlignment = VerticalAlignment.Center,
             Child = new FontIcon
             {
                 FontFamily = new FontFamily("Segoe Fluent Icons"),
-                Glyph = "\uEA8F",
+                Glyph = glyph,
                 FontSize = 13,
-                Foreground = new SolidColorBrush(Color.FromArgb(255, 96, 165, 250)),
+                Foreground = new SolidColorBrush(accent),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             }
@@ -2676,6 +2759,11 @@ public sealed partial class IslandWindow : Window
             BorderThickness = new Thickness(1),
             Child = row
         };
+        if (item.AppId.StartsWith("sheed.", StringComparison.OrdinalIgnoreCase))
+        {
+            ToolTipService.SetToolTip(card, "Click to open Sheed");
+            card.PointerPressed += (_, _) => TryOpenNotificationSourceApp(item);
+        }
         ApplyTypographyRecursive(card, new HashSet<DependencyObject>());
         return card;
     }
@@ -3207,6 +3295,7 @@ public sealed partial class IslandWindow : Window
         if (wasVisible)
         {
             appWindow.Show(activateWindow: false);
+            IslandWindowInterop.EnsureTopmost(this);
             SyncImmediateWindowGeometry();
         }
 
@@ -3248,6 +3337,7 @@ public sealed partial class IslandWindow : Window
                 if (wasVisible)
                 {
                     appWindow.Show(activateWindow: false);
+                    IslandWindowInterop.EnsureTopmost(this);
                     SyncImmediateWindowGeometry();
                 }
             }
@@ -3264,6 +3354,7 @@ public sealed partial class IslandWindow : Window
         else if (wasVisible)
         {
             appWindow.Show(activateWindow: false);
+            IslandWindowInterop.EnsureTopmost(this);
             SyncImmediateWindowGeometry();
         }
     }
@@ -3274,6 +3365,11 @@ public sealed partial class IslandWindow : Window
         var overlay = new SnipOverlayWindow(CaptureOverlayMode.ColorPicker, hwnd);
         overlay.Activate();
         var result = await overlay.WaitForResultAsync();
+
+        if (!_isHidden)
+        {
+            IslandWindowInterop.EnsureTopmost(this);
+        }
 
         if (!result.Cancelled && result.SampledColor is { } color)
         {
@@ -3607,7 +3703,8 @@ public sealed partial class IslandWindow : Window
             isDesktopVisible = DesktopVisibilityDetector.IsDesktopVisibleOnWindowMonitor(hwnd);
             if (!isDesktopVisible)
             {
-                isCursorAtTopEdge = DesktopVisibilityDetector.IsCursorAtTopEdgeZone(hwnd);
+                var notchWidthDip = ComputeNotchTopTriggerWidthDip(settings);
+                isCursorAtTopEdge = DesktopVisibilityDetector.IsCursorAtTopEdgeZone(hwnd, notchWidthDip);
             }
         }
 
@@ -3670,6 +3767,53 @@ public sealed partial class IslandWindow : Window
             IsPrivacyActive: settings.ShowPrivacyDots && _privacyStatus.AnyActive));
 
         SetWindowHidden(!shouldShow);
+
+        if (shouldShow && !_isHidden && !_isSlidingOut)
+        {
+            EnsureTopmostIfObscured(hwnd);
+        }
+    }
+
+    private void EnsureTopmostIfObscured(IntPtr hwnd)
+    {
+        if (!_enableSystemIntegration || _isHidden || hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        if (!IslandWindowInterop.HasTopmostStyle(hwnd))
+        {
+            _lastObscuringHwnd = IntPtr.Zero;
+            _lastTopmostPromoteAt = DateTimeOffset.UtcNow;
+            IslandWindowInterop.EnsureTopmost(this);
+            return;
+        }
+
+        if (!TryGetVisiblePillScreenRect(hwnd, out var pillRect))
+        {
+            return;
+        }
+
+        var obscuringHwnd = DesktopVisibilityDetector.FindObscuringWindowAbove(
+            hwnd,
+            pillRect.Left,
+            pillRect.Top,
+            pillRect.Right,
+            pillRect.Bottom);
+        if (obscuringHwnd == IntPtr.Zero)
+        {
+            _lastObscuringHwnd = IntPtr.Zero;
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        if (obscuringHwnd != _lastObscuringHwnd ||
+            (now - _lastTopmostPromoteAt).TotalMilliseconds >= 1500)
+        {
+            _lastObscuringHwnd = obscuringHwnd;
+            _lastTopmostPromoteAt = now;
+            IslandWindowInterop.EnsureTopmost(this);
+        }
     }
 
     private static double GetNotchEarDip(IslandSettings settings) =>
@@ -3728,6 +3872,8 @@ public sealed partial class IslandWindow : Window
             if (_isSlidingOut)
             {
                 _isSlidingOut = false;
+                _lastObscuringHwnd = IntPtr.Zero;
+                IslandWindowInterop.EnsureTopmost(this);
                 _targetTopOffsetDip = GetNormalTopOffsetDip(settings);
                 UpdateTargetGeometry(animate: true);
                 return;
@@ -3735,6 +3881,7 @@ public sealed partial class IslandWindow : Window
 
             _isHidden = false;
             _isSlidingOut = false;
+            _lastObscuringHwnd = IntPtr.Zero;
             UpdateCollapsedStateUi();
 
             // Compute collapsed size cleanly tucked above the top edge, then slide down into view.
@@ -3745,6 +3892,7 @@ public sealed partial class IslandWindow : Window
                 RootCanvas.Opacity = 0.0;
                 ApplyCurrentGeometryToWindow();
                 appWindow.Show(activateWindow: false);
+                IslandWindowInterop.EnsureTopmost(this);
                 _targetTopOffsetDip = GetNormalTopOffsetDip(settings);
                 UpdateTargetGeometry(animate: true);
             }
@@ -3923,24 +4071,13 @@ public sealed partial class IslandWindow : Window
             collapsedContentW = CollapsedToastWidthDip * collapsedWidthGrow;
             collapsedContentH = CollapsedHeightDip * collapsedHeightGrow;
         }
-        else if (IsMediaActive || _screenRecorder.IsRecording)
-        {
-            var mediaPrivacyExtra = (IsMediaActive && settings.ShowPrivacyDots && _privacyStatus.AnyActive)
-                ? (_measuredMediaPrivacyWidth > 0 ? _measuredMediaPrivacyWidth + 24 : 24)
-                : 0;
-            collapsedContentW = CollapsedMediaWidthDip * collapsedWidthGrow + mediaPrivacyExtra;
-            collapsedContentH = CollapsedHeightDip * collapsedHeightGrow;
-        }
         else
         {
-            RefreshIdleClockMetrics();
-            var hasDots = settings.ShowPrivacyDots && _privacyStatus.AnyActive;
-            var privacyExtra = hasDots ? (_measuredIdlePrivacyWidth > 0 ? _measuredIdlePrivacyWidth + 28 : 28) : 0;
-            var baseIdleW = hasDots ? CollapsedIdlePrivacyWidthDip : CollapsedIdleWidthDip;
-            var minMeasuredW = _measuredIdleTextWidth > 0 ? _measuredIdleTextWidth + 42 + privacyExtra : 0;
-            var minMeasuredH = _measuredIdleTextHeight > 0 ? _measuredIdleTextHeight + 14 : 0;
-            collapsedContentW = Math.Max(baseIdleW * Math.Max(1.0, _currentFontScale), minMeasuredW);
-            collapsedContentH = Math.Max(CollapsedIdleHeightDip * collapsedHeightGrow, minMeasuredH);
+            (collapsedContentW, collapsedContentH) = ComputeBaseCollapsedContentSizeDip(
+                settings,
+                collapsedWidthGrow,
+                collapsedHeightGrow,
+                refreshIdleMetrics: true);
         }
 
         if (CollapsedView.Visibility == Visibility.Visible)
@@ -4248,6 +4385,51 @@ public sealed partial class IslandWindow : Window
         }
 
         UpdateWindowHitTestRegion(dpiScale, hostPxW, hostPxH, pillPxW, pillPxH, pillTopPx);
+    }
+
+    private (double WidthDip, double HeightDip) ComputeBaseCollapsedContentSizeDip(
+        IslandSettings settings,
+        double collapsedWidthGrow,
+        double collapsedHeightGrow,
+        bool refreshIdleMetrics)
+    {
+        if (IsMediaActive || _screenRecorder.IsRecording)
+        {
+            var mediaPrivacyExtra = (IsMediaActive && settings.ShowPrivacyDots && _privacyStatus.AnyActive)
+                ? (_measuredMediaPrivacyWidth > 0 ? _measuredMediaPrivacyWidth + 24 : 24)
+                : 0;
+            return (
+                CollapsedMediaWidthDip * collapsedWidthGrow + mediaPrivacyExtra,
+                CollapsedHeightDip * collapsedHeightGrow);
+        }
+
+        if (refreshIdleMetrics)
+        {
+            RefreshIdleClockMetrics();
+        }
+
+        var hasDots = settings.ShowPrivacyDots && _privacyStatus.AnyActive;
+        var privacyExtra = hasDots ? (_measuredIdlePrivacyWidth > 0 ? _measuredIdlePrivacyWidth + 28 : 28) : 0;
+        var baseIdleW = hasDots ? CollapsedIdlePrivacyWidthDip : CollapsedIdleWidthDip;
+        var minMeasuredW = _measuredIdleTextWidth > 0 ? _measuredIdleTextWidth + 42 + privacyExtra : 0;
+        var minMeasuredH = _measuredIdleTextHeight > 0 ? _measuredIdleTextHeight + 14 : 0;
+        return (
+            Math.Max(baseIdleW * Math.Max(1.0, _currentFontScale), minMeasuredW),
+            Math.Max(CollapsedIdleHeightDip * collapsedHeightGrow, minMeasuredH));
+    }
+
+    private double ComputeNotchTopTriggerWidthDip(IslandSettings settings)
+    {
+        var scale = settings.ScalePercent / 100.0;
+        var fontExtra = Math.Max(0.0, _currentFontScale - 1.0);
+        var collapsedWidthGrow = 1.0 + fontExtra * 0.55;
+        var collapsedHeightGrow = 1.0 + fontExtra * 0.45;
+        var (baseContentW, _) = ComputeBaseCollapsedContentSizeDip(
+            settings,
+            collapsedWidthGrow,
+            collapsedHeightGrow,
+            refreshIdleMetrics: false);
+        return baseContentW * scale + GetNotchEarDip(settings) * 2.0;
     }
 
     private (double WidthDip, double HeightDip) ComputeFixedEnvelopeDip(IslandSettings settings)
@@ -4967,6 +5149,7 @@ public sealed partial class IslandWindow : Window
         _notificationService.NotificationReceived -= OnNotificationReceived;
         _notificationService.HistoryChanged -= OnNotificationsHistoryChanged;
         _notificationService.DatabaseActivityDetected -= OnNotificationDatabaseActivity;
+        _overlaySuppressor.ExternalNotificationOverlayDetected -= OnExternalNotificationOverlayDetected;
         _statusBoard.Changed -= OnStatusBoardChanged;
         _statusBoard.ItemUpserted -= OnStatusBoardItemUpserted;
         _screenRecorder.ElapsedUpdated -= OnRecordingElapsedUpdated;
@@ -4980,6 +5163,7 @@ public sealed partial class IslandWindow : Window
         _agentMonitor.Dispose();
         _localServer.Dispose();
         _overlaySuppressor.Dispose();
+        _externalNotificationService.Dispose();
         _notificationService.Dispose();
         _glassLensRenderer.Dispose();
         _retiredShellClipGeom?.Dispose();
