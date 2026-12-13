@@ -58,6 +58,7 @@ const DEFAULT_SETTINGS: IslandSettingsDto = {
   SuppressNativeVolumeFlyout: true,
   ShowSystemNotifications: true,
   SuppressDefaultNotificationBanners: true,
+  RedirectExternalNotificationPopups: true,
   EnableLocalServer: true,
   LocalServerPort: 17420,
   MonitorAiAgents: true,
@@ -104,7 +105,7 @@ const SECTION_META: {
     id: "notifications",
     label: "Notifications",
     subtitle: "Dynamic Island notifications & Windows bottom-right banners",
-    keywords: "notification notifications windows bottom popup toast banner hide suppress close disable quiet focus"
+    keywords: "notification notifications windows bottom popup toast banner hide suppress close disable quiet focus sheed antivirus shield"
   },
   {
     id: "privacy",
@@ -438,7 +439,7 @@ export default function App() {
               </div>
               <div>
                 <div className="sidebar-brand-title">DynamicNotifier</div>
-                <div className="sidebar-brand-sub">v1.1.0 · Team Ruyin</div>
+                <div className="sidebar-brand-sub">v1.2.0 · Team Ruyin</div>
               </div>
             </div>
           </SidebarHeader>
@@ -776,7 +777,7 @@ export default function App() {
                       <div className="setting-copy">
                         <div className="setting-title">Show Only on Desktop</div>
                         <div className="setting-desc">
-                          Slide cleanly out over active apps until hovering the top screen edge.
+                          Slide cleanly out over active apps until hovering the top-center notch area.
                         </div>
                       </div>
                       <Switch
@@ -868,6 +869,23 @@ export default function App() {
                         checked={settings.SuppressDefaultNotificationBanners}
                         onCheckedChange={(on) =>
                           patchSettings({ SuppressDefaultNotificationBanners: on })
+                        }
+                      />
+                    </div>
+
+                    <div className="hairline-sep" />
+
+                    <div className="setting-row">
+                      <div className="setting-copy">
+                        <div className="setting-title">Redirect Antivirus &amp; Custom Popups (Sheed)</div>
+                        <div className="setting-desc">
+                          Move bottom-right custom app popups (such as Sheed Antivirus alerts) into the Dynamic Island and close the bottom window.
+                        </div>
+                      </div>
+                      <Switch
+                        checked={settings.RedirectExternalNotificationPopups}
+                        onCheckedChange={(on) =>
+                          patchSettings({ RedirectExternalNotificationPopups: on })
                         }
                       />
                     </div>

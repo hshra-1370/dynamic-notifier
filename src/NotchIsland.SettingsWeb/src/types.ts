@@ -35,6 +35,7 @@ export interface IslandSettingsDto {
   SuppressNativeVolumeFlyout: boolean;
   ShowSystemNotifications: boolean;
   SuppressDefaultNotificationBanners: boolean;
+  RedirectExternalNotificationPopups: boolean;
   EnableLocalServer: boolean;
   LocalServerPort: number;
   MonitorAiAgents: boolean;
