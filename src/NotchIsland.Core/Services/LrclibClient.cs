@@ -30,7 +30,7 @@ public sealed partial class LrclibClient
         };
         if (_http.DefaultRequestHeaders.UserAgent.Count == 0)
         {
-            _http.DefaultRequestHeaders.UserAgent.ParseAdd("DynamicNotifier/1.1.0 (Windows Dynamic Island)");
+            _http.DefaultRequestHeaders.UserAgent.ParseAdd("DynamicNotifier/1.2.0 (Windows Dynamic Island)");
         }
     }
 

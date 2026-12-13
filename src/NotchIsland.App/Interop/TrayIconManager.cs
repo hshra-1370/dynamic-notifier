@@ -59,7 +59,7 @@ public sealed class TrayIconManager : IDisposable
             uFlags = Win32Native.NIF_MESSAGE | Win32Native.NIF_ICON | Win32Native.NIF_TIP,
             uCallbackMessage = Win32Native.WM_TRAYICON,
             hIcon = iconHandle,
-            szTip = "DynamicNotifier 1.1.0 (Ctrl+Alt+N)"
+            szTip = "DynamicNotifier 1.2.0 (Ctrl+Alt+N)"
         };
 
         _added = Win32Native.Shell_NotifyIconW(Win32Native.NIM_ADD, ref nid);

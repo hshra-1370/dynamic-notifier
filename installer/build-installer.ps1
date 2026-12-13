@@ -21,7 +21,7 @@ Remove-Item (Join-Path $distDir "NotchIslandPayload.zip") -Force -ErrorAction Si
 Remove-Item (Join-Path $distDir "NotchIsland-Setup.exe") -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $distDir "NotchIsland-Setup.zip") -Force -ErrorAction SilentlyContinue
 
-Write-Host "[0/4] Building React + Glisse Settings UI bundle (DynamicNotifier 1.1.0)..."
+Write-Host "[0/4] Building React + Glisse Settings UI bundle (DynamicNotifier 1.2.0)..."
 $settingsWebDir = Join-Path $repoRoot "src\NotchIsland.SettingsWeb"
 if (Test-Path (Join-Path $settingsWebDir "package.json")) {
     Push-Location $settingsWebDir

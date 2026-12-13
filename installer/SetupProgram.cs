@@ -14,11 +14,11 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("DynamicNotifier Setup")]
-[assembly: AssemblyDescription("Standalone installer for DynamicNotifier 1.1.0 by Ruyin Technical Team")]
+[assembly: AssemblyDescription("Standalone installer for DynamicNotifier 1.2.0 by Ruyin Technical Team")]
 [assembly: AssemblyCompany("Ruyin")]
 [assembly: AssemblyProduct("DynamicNotifier")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace DynamicNotifier.Setup
 {
@@ -26,7 +26,7 @@ namespace DynamicNotifier.Setup
     {
         internal const string AppName = "DynamicNotifier";
         internal const string LegacyAppName = "NotchIsland";
-        internal const string AppVersion = "1.1.0";
+        internal const string AppVersion = "1.2.0";
         internal const string TechnicalTeam = "Ruyin";
         internal const string PayloadResourceName = "DynamicNotifierPayload.zip";
         private const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -283,7 +283,7 @@ namespace DynamicNotifier.Setup
                 Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
                 Program.AppName + ".lnk");
 
-            const string shortcutDesc = "DynamicNotifier 1.1.0 - Liquid Glass Dynamic Island & Notifier by Ruyin";
+            const string shortcutDesc = "DynamicNotifier 1.2.0 - Liquid Glass Dynamic Island & Notifier by Ruyin";
             if (createStartMenuShortcut)
             {
                 CreateShortcut(startMenuShortcut, exePath, fullDir, iconPath, shortcutDesc);
