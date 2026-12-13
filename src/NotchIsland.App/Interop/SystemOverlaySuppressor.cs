@@ -21,15 +21,18 @@ public sealed class SystemOverlaySuppressor : IDisposable
 
     private readonly ConcurrentDictionary<uint, string> _processNameCache = new();
     private readonly ConcurrentDictionary<nint, long> _lastSuppressedTickByHwnd = new();
+    private readonly ConcurrentDictionary<nint, long> _lastExternalOverlayTickByHwnd = new();
     private readonly List<IntPtr> _winEventHooks = new();
     private Win32Native.WinEventDelegate? _winEventDelegate;
     private bool _suppressVolumeOsd;
     private bool _suppressToastBanners;
+    private bool _suppressExternalPopups;
     private bool _disposed;
 
     public event EventHandler? ToastBannerSuppressed;
+    public event EventHandler<IntPtr>? ExternalNotificationOverlayDetected;
 
-    public void Configure(bool suppressVolumeOsd, bool suppressToastBanners)
+    public void Configure(bool suppressVolumeOsd, bool suppressToastBanners, bool suppressExternalPopups = true)
     {
         if (_disposed)
         {
@@ -38,10 +41,11 @@ public sealed class SystemOverlaySuppressor : IDisposable
 
         _suppressVolumeOsd = suppressVolumeOsd;
         _suppressToastBanners = suppressToastBanners;
+        _suppressExternalPopups = suppressExternalPopups;
 
         UninstallHooks();
 
-        if (_suppressVolumeOsd || _suppressToastBanners)
+        if (_suppressVolumeOsd || _suppressToastBanners || _suppressExternalPopups)
         {
             InstallHooks();
             ScanAndSuppressVisibleOverlays();
@@ -50,7 +54,7 @@ public sealed class SystemOverlaySuppressor : IDisposable
 
     public void ScanAndSuppressVisibleOverlays()
     {
-        if (_disposed || (!_suppressVolumeOsd && !_suppressToastBanners))
+        if (_disposed || (!_suppressVolumeOsd && !_suppressToastBanners && !_suppressExternalPopups))
         {
             return;
         }
@@ -67,7 +71,7 @@ public sealed class SystemOverlaySuppressor : IDisposable
         _winEventDelegate = OnWinEvent;
         AddWinEventHook(Win32Native.EVENT_OBJECT_SHOW);
 
-        if (_suppressToastBanners)
+        if (_suppressToastBanners || _suppressExternalPopups)
         {
             foreach (var evt in ToastHookEvents)
             {
@@ -144,7 +148,7 @@ public sealed class SystemOverlaySuppressor : IDisposable
         }
 
         var procName = GetProcessName(pid);
-        if (!IsRelevantShellProcess(procName))
+        if (!IsRelevantOverlayProcess(procName))
         {
             return;
         }
@@ -163,6 +167,13 @@ public sealed class SystemOverlaySuppressor : IDisposable
             return;
         }
 
+        if (_suppressExternalPopups && IsExternalNotificationOverlay(hwnd, procName, className))
+        {
+            HideOverlayWindow(hwnd);
+            NotifyExternalOverlayThrottled(hwnd);
+            return;
+        }
+
         if (_suppressToastBanners && IsNativeToastBannerWindow(hwnd, procName, className))
         {
             HideOverlayWindow(hwnd);
@@ -170,10 +181,11 @@ public sealed class SystemOverlaySuppressor : IDisposable
         }
     }
 
-    private static bool IsRelevantShellProcess(string procName) =>
+    private static bool IsRelevantOverlayProcess(string procName) =>
         procName.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase) ||
         procName.Equals("ShellHost", StringComparison.OrdinalIgnoreCase) ||
-        procName.Equals("explorer", StringComparison.OrdinalIgnoreCase);
+        procName.Equals("explorer", StringComparison.OrdinalIgnoreCase) ||
+        ToastBannerWindowMatcher.IsExternalNotificationOverlayHostProcess(procName);
 
     private static void HideOverlayWindow(IntPtr hwnd)
     {
@@ -208,6 +220,42 @@ public sealed class SystemOverlaySuppressor : IDisposable
 
         _lastSuppressedTickByHwnd[key] = now;
         ToastBannerSuppressed?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void NotifyExternalOverlayThrottled(IntPtr hwnd)
+    {
+        var now = Environment.TickCount64;
+        var key = (nint)hwnd;
+        if (_lastExternalOverlayTickByHwnd.TryGetValue(key, out var prev) && now - prev < 60)
+        {
+            return;
+        }
+
+        if (_lastExternalOverlayTickByHwnd.Count > 64)
+        {
+            _lastExternalOverlayTickByHwnd.Clear();
+        }
+
+        _lastExternalOverlayTickByHwnd[key] = now;
+        ExternalNotificationOverlayDetected?.Invoke(this, hwnd);
+    }
+
+    private static bool IsExternalNotificationOverlay(IntPtr hwnd, string procName, string className)
+    {
+        if (!ToastBannerWindowMatcher.IsExternalNotificationOverlayHostProcess(procName))
+        {
+            return false;
+        }
+
+        var titleSb = new StringBuilder(128);
+        Win32Native.GetWindowTextW(hwnd, titleSb, titleSb.Capacity);
+        var isForeground = Win32Native.GetForegroundWindow() == hwnd;
+
+        return ToastBannerWindowMatcher.IsExternalNotificationOverlayWindow(
+            procName,
+            className,
+            titleSb.ToString(),
+            isForeground);
     }
 
     private bool IsNativeVolumeOsdWindow(IntPtr hwnd, string procName, string className)
@@ -376,5 +424,6 @@ public sealed class SystemOverlaySuppressor : IDisposable
         UninstallHooks();
         _processNameCache.Clear();
         _lastSuppressedTickByHwnd.Clear();
+        _lastExternalOverlayTickByHwnd.Clear();
     }
 }

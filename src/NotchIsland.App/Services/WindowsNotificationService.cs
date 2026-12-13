@@ -20,6 +20,7 @@ public sealed class WindowsNotificationService : IDisposable
     private FileSystemWatcher? _watcher;
     private Timer? _pollTimer;
     private long _lastSeenId;
+    private long _nextExternalId;
     private long _lastFileStampTicks;
     private bool _initialized;
     private bool _enabled;
@@ -70,6 +71,47 @@ public sealed class WindowsNotificationService : IDisposable
         {
             StopMonitoring();
         }
+    }
+
+    public SystemNotificationItem PublishExternalNotification(
+        string appId,
+        string appName,
+        string title,
+        string body,
+        DateTimeOffset? timestamp = null)
+    {
+        var id = Interlocked.Decrement(ref _nextExternalId);
+        var item = new SystemNotificationItem(
+            id,
+            appId,
+            appName,
+            title,
+            body,
+            timestamp ?? DateTimeOffset.Now);
+
+        bool notify;
+        lock (_syncGate)
+        {
+            if (_disposed)
+            {
+                return item;
+            }
+
+            _recent.Insert(0, item);
+            if (_recent.Count > 40)
+            {
+                _recent.RemoveRange(40, _recent.Count - 40);
+            }
+            notify = _enabled;
+        }
+
+        HistoryChanged?.Invoke(this, EventArgs.Empty);
+        if (notify)
+        {
+            NotificationReceived?.Invoke(this, item);
+        }
+
+        return item;
     }
 
     public void TriggerImmediateCheck()
@@ -161,8 +203,14 @@ public sealed class WindowsNotificationService : IDisposable
                 {
                     _initialized = true;
                     _lastSeenId = queried.Max(static x => x.Id);
+                    var externalItems = _recent.Where(static x => x.Id < 0).ToList();
                     _recent.Clear();
+                    _recent.AddRange(externalItems);
                     _recent.AddRange(queried.OrderByDescending(static x => x.Id).Take(25));
+                    if (_recent.Count > 40)
+                    {
+                        _recent.RemoveRange(40, _recent.Count - 40);
+                    }
                 }
                 else
                 {

@@ -474,6 +474,9 @@ public sealed partial class SettingsWindow : Window
                         case nameof(IslandSettings.SuppressDefaultNotificationBanners):
                             s.SuppressDefaultNotificationBanners = prop.Value.GetBoolean();
                             break;
+                        case nameof(IslandSettings.RedirectExternalNotificationPopups):
+                            s.RedirectExternalNotificationPopups = prop.Value.GetBoolean();
+                            break;
                         case nameof(IslandSettings.ShowPrivacyDots):
                             s.ShowPrivacyDots = prop.Value.GetBoolean();
                             break;
