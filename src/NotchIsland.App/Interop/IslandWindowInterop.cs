@@ -76,7 +76,49 @@ public static class IslandWindowInterop
             hwnd,
             Win32Native.HWND_TOPMOST,
             0, 0, 0, 0,
-            Win32Native.SWP_NOMOVE | Win32Native.SWP_NOSIZE | Win32Native.SWP_NOACTIVATE | Win32Native.SWP_FRAMECHANGED);
+            Win32Native.SWP_NOMOVE | Win32Native.SWP_NOSIZE | Win32Native.SWP_NOACTIVATE | Win32Native.SWP_NOOWNERZORDER | Win32Native.SWP_FRAMECHANGED);
+    }
+
+    public static bool HasTopmostStyle(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        var exStyle = Win32Native.GetWindowLongPtr(hwnd, Win32Native.GWL_EXSTYLE).ToInt64();
+        return (exStyle & Win32Native.WS_EX_TOPMOST) != 0;
+    }
+
+    public static void EnsureTopmost(Window window)
+    {
+        var hwnd = GetHwnd(window);
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var appWindow = GetAppWindow(window);
+        if (appWindow.Presenter is OverlappedPresenter presenter && !presenter.IsAlwaysOnTop)
+        {
+            presenter.IsAlwaysOnTop = true;
+        }
+
+        var exStyle = Win32Native.GetWindowLongPtr(hwnd, Win32Native.GWL_EXSTYLE).ToInt64();
+        var desiredExStyle = (exStyle & ~WS_EX_APPWINDOW) | Win32Native.WS_EX_TOOLWINDOW | Win32Native.WS_EX_TOPMOST;
+        var flags = Win32Native.SWP_NOMOVE | Win32Native.SWP_NOSIZE | Win32Native.SWP_NOACTIVATE | Win32Native.SWP_NOOWNERZORDER;
+
+        if (desiredExStyle != exStyle)
+        {
+            Win32Native.SetWindowLongPtr(hwnd, Win32Native.GWL_EXSTYLE, new IntPtr(desiredExStyle));
+            flags |= Win32Native.SWP_FRAMECHANGED;
+        }
+
+        Win32Native.SetWindowPos(
+            hwnd,
+            Win32Native.HWND_TOPMOST,
+            0, 0, 0, 0,
+            flags);
     }
 
     public static (int PxWidth, int PxHeight, float RadiusPx) PositionTopCenter(

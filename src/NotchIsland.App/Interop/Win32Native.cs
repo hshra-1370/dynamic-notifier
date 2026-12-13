@@ -72,6 +72,8 @@ internal static class Win32Native
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_FRAMECHANGED = 0x0020;
     public const uint SWP_HIDEWINDOW = 0x0080;
+    public const uint SWP_NOOWNERZORDER = 0x0200;
+    public const uint GW_HWNDPREV = 3;
 
     public static readonly IntPtr HWND_TOPMOST = new(-1);
 
@@ -132,6 +134,9 @@ internal static class Win32Native
 
     [DllImport("user32.dll", EntryPoint = "CallWindowProcW")]
     public static extern IntPtr CallWindowProc(IntPtr lpPrevWndFunc, IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
