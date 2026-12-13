@@ -36,6 +36,7 @@ public sealed class SettingsServiceTests : IDisposable
             s.ShowQuickControlsBrightness = false;
             s.ShowQuickControlsPowerModes = false;
             s.SuppressNativeVolumeFlyout = true;
+            s.RedirectExternalNotificationPopups = false;
             s.ShowOnlyOnDesktop = false;
             s.TopEdgeRevealSeconds = 18;
             s.FontFamily = "Cascadia Mono";
@@ -64,6 +65,7 @@ public sealed class SettingsServiceTests : IDisposable
         Assert.False(reloaded.ShowQuickControlsBrightness);
         Assert.False(reloaded.ShowQuickControlsPowerModes);
         Assert.True(reloaded.SuppressNativeVolumeFlyout);
+        Assert.False(reloaded.RedirectExternalNotificationPopups);
         Assert.False(reloaded.ShowOnlyOnDesktop);
         Assert.Equal(18, reloaded.TopEdgeRevealSeconds);
         Assert.Equal("Cascadia Mono", reloaded.FontFamily);
@@ -165,6 +167,7 @@ public sealed class SettingsServiceTests : IDisposable
         var service = new SettingsService(_settingsFile);
         Assert.True(service.Current.EnableVideoWallpaper);
         Assert.Equal(@"C:\Videos\loop_hdr.mp4", service.Current.VideoWallpaperPath);
+        Assert.True(service.Current.RedirectExternalNotificationPopups);
     }
 
     public void Dispose()

@@ -171,4 +171,32 @@ public sealed class ToastBannerWindowMatcherTests
 
         Assert.False(match);
     }
+
+    [Fact]
+    public void MatchesSheedNotificationOverlayWindowAndExcludesAuxiliaryWindows()
+    {
+        Assert.True(ToastBannerWindowMatcher.IsExternalNotificationOverlayWindow(
+            processName: "SheedNotification",
+            className: "HwndWrapper[SheedNotification.exe;;b22377f6-c1cc-4a3d-9e64-06d78f395a27]",
+            title: "Sheed Notification",
+            isForegroundWindow: false));
+
+        Assert.False(ToastBannerWindowMatcher.IsExternalNotificationOverlayWindow(
+            processName: "SheedNotification",
+            className: "HwndWrapper[SheedNotification.exe;;7c19f102-f90e-4380-b43c-be77e358af65]",
+            title: "Hidden Window",
+            isForegroundWindow: false));
+
+        Assert.False(ToastBannerWindowMatcher.IsExternalNotificationOverlayWindow(
+            processName: "SheedAntivirus",
+            className: "HwndWrapper[SheedAntivirus.exe;;516dd242-eb25-4eac-adf0-07c70dad88c8]",
+            title: "Sheed Antivirus",
+            isForegroundWindow: false));
+
+        Assert.False(ToastBannerWindowMatcher.IsExternalNotificationOverlayWindow(
+            processName: "SheedNotification",
+            className: "HwndWrapper[SheedNotification.exe;;b22377f6-c1cc-4a3d-9e64-06d78f395a27]",
+            title: "Sheed Notification",
+            isForegroundWindow: true));
+    }
 }

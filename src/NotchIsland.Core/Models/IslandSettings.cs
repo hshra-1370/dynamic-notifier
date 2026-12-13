@@ -58,6 +58,7 @@ public sealed class IslandSettings
     public bool SuppressNativeVolumeFlyout { get; set; } = true;
     public bool ShowSystemNotifications { get; set; } = true;
     public bool SuppressDefaultNotificationBanners { get; set; } = true;
+    public bool RedirectExternalNotificationPopups { get; set; } = true;
     public bool EnableLocalServer { get; set; } = true;
     public int LocalServerPort { get; set; } = 17420;
     public bool MonitorAiAgents { get; set; } = true;
@@ -108,6 +109,7 @@ public sealed class IslandSettings
             SuppressNativeVolumeFlyout = SuppressNativeVolumeFlyout,
             ShowSystemNotifications = ShowSystemNotifications,
             SuppressDefaultNotificationBanners = SuppressDefaultNotificationBanners,
+            RedirectExternalNotificationPopups = RedirectExternalNotificationPopups,
             EnableLocalServer = EnableLocalServer,
             LocalServerPort = LocalServerPort,
             MonitorAiAgents = MonitorAiAgents,

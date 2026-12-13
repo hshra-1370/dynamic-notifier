@@ -25,6 +25,31 @@ public static class ToastBannerWindowMatcher
         (processName.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase) ||
          processName.Equals("ShellHost", StringComparison.OrdinalIgnoreCase));
 
+    public static bool IsExternalNotificationOverlayHostProcess(string? processName) =>
+        !string.IsNullOrWhiteSpace(processName) &&
+        processName.Equals("SheedNotification", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsExternalNotificationOverlayWindow(
+        string? processName,
+        string? className,
+        string? title,
+        bool isForegroundWindow)
+    {
+        if (isForegroundWindow || !IsExternalNotificationOverlayHostProcess(processName))
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(className) ||
+            !className.StartsWith("HwndWrapper[", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return !string.IsNullOrWhiteSpace(title) &&
+               title.Trim().Equals("Sheed Notification", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static bool IsSupportedWindowClass(string? className) =>
         !string.IsNullOrWhiteSpace(className) &&
         (className.Equals("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase) ||
