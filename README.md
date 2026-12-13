@@ -1,6 +1,6 @@
 # DynamicNotifier
 
-**Version `1.1.0`** · Maintained by **Ruyin Technical Team** · **Open Source (MIT License)**
+**Version `1.2.0`** · Maintained by **Ruyin Technical Team** · **Open Source (MIT License)**
 
 **DynamicNotifier** is a lightweight, hardware-accelerated Windows 10 / 11 desktop hub built with **WinUI 3**, **Windows Composition (`HostBackdropBrush` + Win2D shaders)**, and **React 19 + [`0kzh/glisse`](https://github.com/0kzh/glisse)** inside WebView2. It transforms the top bezel of your monitor into an interactive **Liquid Glass Dynamic Island** or **Curved Hardware Notch (`S-curve`)** for media controls, synced lyrics, encrypted clipboard history, notifications, quick system toggles, live HDR video wallpapers, and AI coding agent telemetry.
 
@@ -19,7 +19,7 @@
   - Supports **Liquid Glass** (adjustable tint/opacity `0–100%` and blur `0–100%`) and **Pure Black** obsidian surfaces.
 - **Smooth Fixed-Envelope Animations**:
   - Keeps the underlying transparent `HWND` at a precomputed top-center envelope so expanding/collapsing, switching tabs, and top-edge hide/reveal slides animate without window resize jitter or flickering, with configurable animation speed (`0.4x – 2.5x`), typography (`FontFamily`, `FontSize`), and scale (`80% – 140%`).
-  - Optional **Show Only When Desktop Visible** mode with configurable **Top-Edge Hover Reveal** timer (`2–120s`).
+  - Optional **Show Only on Desktop** mode with configurable **Top-Edge Hover Reveal** timer (`2–120s`) triggered strictly over the centered notch zone, plus automatic `HWND_TOPMOST` Z-order preservation over active windows.
   - Centered idle digital clock (`HH:mm:ss`) when nothing active is playing.
 
 ### 2. Glisse iOS 26 Settings Window (`React 19` + `glisse` in `WebView2`)
@@ -36,7 +36,7 @@
 - Automatically filters sensitive entries from password managers (`ClipboardFilter`) and lets you search/filter (`All`, `Text`, `Links`, `Images`, `Files`, `Snippets`).
 
 ### 5. Top-Edge System Flyouts, Notifications & Privacy Indicators
-- **Notification Hub & OSD Replacement**: Surfaces Windows toast notifications at the top island banner and feed tab with optional suppression of native bottom-right toast popups and the default Windows volume popup (`VolumeKeyHook` + `SystemOverlaySuppressor`).
+- **Notification Hub & OSD Replacement**: Surfaces Windows toast notifications and redirected external desktop popups (such as Sheed Notification) at the top island banner and feed tab with optional suppression of native bottom-right toast popups and the default Windows volume popup (`VolumeKeyHook` + `SystemOverlaySuppressor` + `ExternalOverlayNotificationService`).
 - **Privacy Indicators & Calls**: Colored indicators and source badges whenever **Microphone** (emerald), **Camera** (orange), or **Screen Capture** (rose) are active, paired with a global **Mic Mute** toggle, live call duration timer, and in-island **Camera Mirror** preview.
 
 ### 6. Responsive Control Center (Quick Controls)
@@ -128,7 +128,7 @@ npm install
 npm run build
 cd ..\..
 
-# 3. Run unit tests (59 tests in NotchIsland.Core.Tests)
+# 3. Run unit tests (67 tests in NotchIsland.Core.Tests)
 dotnet test tests\NotchIsland.Core.Tests\NotchIsland.Core.Tests.csproj -c Release
 
 # 4. Build or run the desktop app directly
@@ -178,6 +178,21 @@ dynamic-notifier/
 - **Encrypted Clipboard**: `%LocalAppData%\DynamicNotifier\clipboard.dat` (DPAPI `CurrentUser` scope)
 - **WebView2 Cache**: `%LocalAppData%\DynamicNotifier\WebView2Data`
 - **Captures & Recordings**: `%UserProfile%\Pictures\DynamicNotifier\Captures` & `Recordings`
+
+---
+
+## Changelog
+
+### v1.2.0
+- **Centered Notch Top-Edge Reveal**: Restricted top-edge reveal when hidden behind active windows to a centered `3x` notch-width zone (`IsCursorInNotchTopEdgeZone`) with DPI and multi-monitor scaling instead of triggering across the entire top screen edge.
+- **Automatic Topmost Z-Order Preservation**: Re-asserts `HWND_TOPMOST` without stealing focus (`SWP_NOACTIVATE`) on show, screen capture/snip restore, display changes, and whenever an external window overlaps the visible pill (`EnsureTopmost` & `FindObscuringWindowAbove`).
+- **External Desktop Popup Redirection**: Added `ExternalOverlayNotificationService`, `ExternalNotificationFormatter`, and the `RedirectExternalNotificationPopups` setting/toggle to capture external bottom-right popup alerts (such as Sheed Notification) into the Dynamic Island feed and dismiss the overlay window.
+- **Responsive Typography & Borderless Glass Shell**: Added global font family/size scaling (`FontFamily`, `FontSize`) across collapsed/expanded views and borderless interior Liquid Glass sheen without outer strokes.
+- **Continuous Live Video Wallpaper**: Live video wallpaper now plays continuously behind open windows (`PauseWallpaperWhenCovered` setting removed).
+- **Screen Recording Scanline Fix**: Fixed inverted frames during MP4 screen recording by using bottom-up DIB capture (`biHeight = height`).
+
+### v1.1.0
+- **DynamicNotifier Launch & Standalone Setup**: Rebranded from `NotchIsland` to `DynamicNotifier` with standalone x64 setup wizard (`DynamicNotifier-Setup.exe`), automatic legacy settings/clipboard migration, curved S-curve Notch & floating Island geometries, Liquid Glass Composition/Win2D shaders, React 19 + Glisse WebView2 settings UI, SMTC media + LRCLIB synced lyrics, DPAPI clipboard history, Quick Controls, Privacy Indicators, Live HDR Video Wallpaper, and AI Agent Monitor + CLI/HTTP API.
 
 ---
 
