@@ -64,7 +64,7 @@ public partial class App : Application
         _settingsService = new SettingsService();
         _mediaService = new SmtcMediaService();
         _lrclibClient = new LrclibClient();
-        _clipboardStore = new ClipboardHistoryStore();
+        _clipboardStore = new ClipboardHistoryStore(persistDebounce: TimeSpan.FromMilliseconds(350));
         _coreAudioService = new CoreAudioService();
         _brightnessService = new BrightnessService();
         _batteryService = new BatteryMonitorService();

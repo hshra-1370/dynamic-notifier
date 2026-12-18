@@ -125,6 +125,31 @@ public sealed class ClipboardTests : IDisposable
         Assert.DoesNotContain(entries, e => e.FullText == "Entry 0");
     }
 
+    [Fact]
+    public void ClipboardHistoryStore_DebouncedPersistenceTracksVersionsAndFlushesCleanly()
+    {
+        using var store = new ClipboardHistoryStore(_storePath, persistDebounce: TimeSpan.FromMilliseconds(120));
+        var initialVersion = store.Version;
+
+        for (var i = 0; i < 15; i++)
+        {
+            var txt = $"Burst item {i}";
+            store.AddOrPromote(new ClipboardEntry
+            {
+                Kind = ClipboardItemKind.Text,
+                PreviewText = txt,
+                FullText = txt,
+                ContentHash = ClipboardFilter.ComputeTextHash(ClipboardItemKind.Text, txt)
+            });
+        }
+
+        Assert.Equal(initialVersion + 15, store.Version);
+        store.Flush();
+
+        var reloaded = new ClipboardHistoryStore(_storePath);
+        Assert.Equal(15, reloaded.Count);
+    }
+
     public void Dispose()
     {
         try

@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices.WindowsRuntime;
 using NotchIsland.App.Interop;
 using NotchIsland.Core.Models;
@@ -14,7 +13,7 @@ namespace NotchIsland.App.Services;
 /// Listens for Windows clipboard updates, filters out password managers & sensitive flags,
 /// and stores entries encrypted via DPAPI in <see cref="ClipboardHistoryStore"/>.
 /// </summary>
-public sealed class ClipboardMonitorService
+public sealed class ClipboardMonitorService : IDisposable
 {
     private const int MaxTextBytes = 256 * 1024;
     private const uint MaxImageDimension = 1600;
@@ -29,7 +28,10 @@ public sealed class ClipboardMonitorService
     private readonly ClipboardHistoryStore _store;
     private readonly SettingsService _settingsService;
     private readonly SemaphoreSlim _captureGate = new(1, 1);
+    private readonly SemaphoreSlim _copyGate = new(1, 1);
+    private InMemoryRandomAccessStream? _activeBitmapStream;
     private DateTimeOffset _suppressUntil = DateTimeOffset.MinValue;
+    private bool _disposed;
 
     public ClipboardMonitorService(ClipboardHistoryStore store, SettingsService settingsService)
     {
@@ -42,7 +44,7 @@ public sealed class ClipboardMonitorService
     public async Task OnClipboardUpdatedAsync()
     {
         var settings = _settingsService.Current;
-        if (!settings.SaveClipboardHistory || DateTimeOffset.UtcNow < _suppressUntil)
+        if (_disposed || !settings.SaveClipboardHistory || DateTimeOffset.UtcNow < _suppressUntil)
         {
             return;
         }
@@ -50,7 +52,7 @@ public sealed class ClipboardMonitorService
         await _captureGate.WaitAsync();
         try
         {
-            if (DateTimeOffset.UtcNow < _suppressUntil)
+            if (_disposed || DateTimeOffset.UtcNow < _suppressUntil)
             {
                 return;
             }
@@ -81,7 +83,7 @@ public sealed class ClipboardMonitorService
             }
 
             var entry = await ExtractEntryAsync(content, sourceProcessName);
-            if (entry is not null)
+            if (entry is not null && !_disposed)
             {
                 _store.AddOrPromote(entry, settings.MaxClipboardItems);
             }
@@ -97,8 +99,20 @@ public sealed class ClipboardMonitorService
 
     public async Task<bool> CopyEntryToClipboardAsync(ClipboardEntry entry)
     {
+        if (_disposed)
+        {
+            return false;
+        }
+
+        await _copyGate.WaitAsync();
+        InMemoryRandomAccessStream? pendingBitmapStream = null;
         try
         {
+            if (_disposed)
+            {
+                return false;
+            }
+
             _suppressUntil = DateTimeOffset.UtcNow.AddMilliseconds(900);
             var pkg = new DataPackage();
 
@@ -118,10 +132,10 @@ public sealed class ClipboardMonitorService
                     {
                         return false;
                     }
-                    var stream = new InMemoryRandomAccessStream();
-                    await stream.WriteAsync(entry.ImagePngBytes.AsBuffer());
-                    stream.Seek(0);
-                    pkg.SetBitmap(RandomAccessStreamReference.CreateFromStream(stream));
+                    pendingBitmapStream = new InMemoryRandomAccessStream();
+                    await pendingBitmapStream.WriteAsync(entry.ImagePngBytes.AsBuffer());
+                    pendingBitmapStream.Seek(0);
+                    pkg.SetBitmap(RandomAccessStreamReference.CreateFromStream(pendingBitmapStream));
                     break;
 
                 case ClipboardItemKind.Files:
@@ -160,12 +174,29 @@ public sealed class ClipboardMonitorService
             }
 
             Clipboard.SetContent(pkg);
-            Clipboard.Flush();
+            try
+            {
+                Clipboard.Flush();
+            }
+            catch
+            {
+            }
+
+            // Clipboard now owns the new package; retire any previous image stream so only <=1 stays open.
+            var previousStream = _activeBitmapStream;
+            _activeBitmapStream = pendingBitmapStream;
+            pendingBitmapStream = null;
+            previousStream?.Dispose();
             return true;
         }
         catch
         {
+            pendingBitmapStream?.Dispose();
             return false;
+        }
+        finally
+        {
+            _copyGate.Release();
         }
     }
 
@@ -261,8 +292,7 @@ public sealed class ClipboardMonitorService
                 return string.Empty;
             }
 
-            using var proc = Process.GetProcessById((int)pid);
-            return proc.ProcessName;
+            return Win32Native.TryGetProcessNameById(pid);
         }
         catch
         {
@@ -360,59 +390,85 @@ public sealed class ClipboardMonitorService
         try
         {
             using var srcStream = await bitmapRef.OpenReadAsync();
-            var decoder = await BitmapDecoder.CreateAsync(srcStream);
-            var origW = decoder.PixelWidth;
-            var origH = decoder.PixelHeight;
-            if (origW == 0 || origH == 0)
+            if (srcStream.Size > 64UL * 1024 * 1024)
             {
                 return null;
             }
 
-            var targetW = origW;
-            var targetH = origH;
-            if (Math.Max(origW, origH) > MaxImageDimension)
+            using var copyStream = new InMemoryRandomAccessStream();
+            await RandomAccessStream.CopyAsync(srcStream, copyStream);
+            copyStream.Seek(0);
+
+            return await Task.Run(async () =>
             {
-                var ratio = MaxImageDimension / (double)Math.Max(origW, origH);
-                targetW = Math.Max(1, (uint)Math.Round(origW * ratio));
-                targetH = Math.Max(1, (uint)Math.Round(origH * ratio));
-            }
+                var decoder = await BitmapDecoder.CreateAsync(copyStream);
+                var origW = decoder.PixelWidth;
+                var origH = decoder.PixelHeight;
+                if (origW == 0 || origH == 0)
+                {
+                    return ((byte[] Bytes, int Width, int Height)?)null;
+                }
 
-            var transform = new BitmapTransform
-            {
-                ScaledWidth = targetW,
-                ScaledHeight = targetH,
-                InterpolationMode = BitmapInterpolationMode.Fant
-            };
+                var targetW = origW;
+                var targetH = origH;
+                if (Math.Max(origW, origH) > MaxImageDimension)
+                {
+                    var ratio = MaxImageDimension / (double)Math.Max(origW, origH);
+                    targetW = Math.Max(1, (uint)Math.Round(origW * ratio));
+                    targetH = Math.Max(1, (uint)Math.Round(origH * ratio));
+                }
 
-            var pixelData = await decoder.GetPixelDataAsync(
-                BitmapPixelFormat.Bgra8,
-                BitmapAlphaMode.Premultiplied,
-                transform,
-                ExifOrientationMode.RespectExifOrientation,
-                ColorManagementMode.DoNotColorManage);
+                var transform = new BitmapTransform
+                {
+                    ScaledWidth = targetW,
+                    ScaledHeight = targetH,
+                    InterpolationMode = BitmapInterpolationMode.Fant
+                };
 
-            var pixels = pixelData.DetachPixelData();
+                var pixelData = await decoder.GetPixelDataAsync(
+                    BitmapPixelFormat.Bgra8,
+                    BitmapAlphaMode.Premultiplied,
+                    transform,
+                    ExifOrientationMode.RespectExifOrientation,
+                    ColorManagementMode.DoNotColorManage);
 
-            using var outStream = new InMemoryRandomAccessStream();
-            var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, outStream);
-            encoder.SetPixelData(
-                BitmapPixelFormat.Bgra8,
-                BitmapAlphaMode.Premultiplied,
-                targetW,
-                targetH,
-                96,
-                96,
-                pixels);
-            await encoder.FlushAsync();
+                var pixels = pixelData.DetachPixelData();
 
-            var bytes = new byte[outStream.Size];
-            outStream.Seek(0);
-            await outStream.ReadAsync(bytes.AsBuffer(), (uint)outStream.Size, InputStreamOptions.None);
-            return (bytes, (int)origW, (int)origH);
+                using var outStream = new InMemoryRandomAccessStream();
+                var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, outStream);
+                encoder.SetPixelData(
+                    BitmapPixelFormat.Bgra8,
+                    BitmapAlphaMode.Premultiplied,
+                    targetW,
+                    targetH,
+                    96,
+                    96,
+                    pixels);
+                await encoder.FlushAsync();
+
+                var bytes = new byte[outStream.Size];
+                outStream.Seek(0);
+                await outStream.ReadAsync(bytes.AsBuffer(), (uint)outStream.Size, InputStreamOptions.None);
+                return (bytes, (int)origW, (int)origH);
+            });
         }
         catch
         {
             return null;
         }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _activeBitmapStream?.Dispose();
+        _activeBitmapStream = null;
+        _captureGate.Dispose();
+        _copyGate.Dispose();
     }
 }

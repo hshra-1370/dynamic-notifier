@@ -6,7 +6,7 @@ namespace NotchIsland.Core.Services;
 /// <summary>
 /// Thread-safe, DPAPI-encrypted local store for clipboard history and pinned snippets.
 /// </summary>
-public sealed class ClipboardHistoryStore
+public sealed class ClipboardHistoryStore : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -14,20 +14,44 @@ public sealed class ClipboardHistoryStore
     };
 
     private readonly object _gate = new();
+    private readonly object _saveStateGate = new();
+    private readonly object _ioGate = new();
     private readonly string _storePath;
     private readonly IClipboardCrypto _crypto;
+    private readonly TimeSpan _persistDebounce;
     private readonly List<ClipboardEntry> _entries;
+    private long _version = 1;
+    private long _flushedVersion = 1;
+    private long _pendingVersion;
+    private List<ClipboardEntry>? _pendingSnapshot;
+    private CancellationTokenSource? _debounceCts;
+    private bool _disposed;
 
-    public ClipboardHistoryStore(string? storePath = null, IClipboardCrypto? crypto = null)
+    public ClipboardHistoryStore(
+        string? storePath = null,
+        IClipboardCrypto? crypto = null,
+        TimeSpan? persistDebounce = null)
     {
         _storePath = storePath ?? GetDefaultPath();
         _crypto = crypto ?? new DpapiClipboardCrypto();
+        _persistDebounce = persistDebounce.GetValueOrDefault(TimeSpan.Zero);
         _entries = LoadFromDisk();
     }
 
     public event EventHandler? Changed;
 
     public string StorePath => _storePath;
+
+    public long Version
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _version;
+            }
+        }
+    }
 
     public IReadOnlyList<ClipboardEntry> Query(ClipboardFilterTab filter, int maxResults = 100)
     {
@@ -68,6 +92,8 @@ public sealed class ClipboardHistoryStore
     {
         ArgumentNullException.ThrowIfNull(entry);
 
+        List<ClipboardEntry> snapshot;
+        long version;
         lock (_gate)
         {
             var existingIdx = _entries.FindIndex(e => string.Equals(e.ContentHash, entry.ContentHash, StringComparison.Ordinal));
@@ -88,15 +114,19 @@ public sealed class ClipboardHistoryStore
             }
 
             TrimUnpinnedOverflow(Math.Clamp(maxUnpinnedItems, 5, 500));
-            SaveToDisk();
+            version = ++_version;
+            snapshot = _entries.ToList();
         }
 
+        QueueOrSaveSnapshot(snapshot, version);
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
     public bool TogglePin(Guid id)
     {
         bool? newState = null;
+        List<ClipboardEntry>? snapshot = null;
+        long version = 0;
         lock (_gate)
         {
             var idx = _entries.FindIndex(e => e.Id == id);
@@ -109,15 +139,19 @@ public sealed class ClipboardHistoryStore
             var toggled = !current.IsPinned;
             _entries[idx] = current with { IsPinned = toggled };
             newState = toggled;
-            SaveToDisk();
+            version = ++_version;
+            snapshot = _entries.ToList();
         }
 
+        QueueOrSaveSnapshot(snapshot, version);
         Changed?.Invoke(this, EventArgs.Empty);
         return newState.Value;
     }
 
     public bool Delete(Guid id)
     {
+        List<ClipboardEntry> snapshot;
+        long version;
         lock (_gate)
         {
             var removed = _entries.RemoveAll(e => e.Id == id) > 0;
@@ -125,9 +159,11 @@ public sealed class ClipboardHistoryStore
             {
                 return false;
             }
-            SaveToDisk();
+            version = ++_version;
+            snapshot = _entries.ToList();
         }
 
+        QueueOrSaveSnapshot(snapshot, version);
         Changed?.Invoke(this, EventArgs.Empty);
         return true;
     }
@@ -135,6 +171,8 @@ public sealed class ClipboardHistoryStore
     public int ClearUnpinned()
     {
         int removedCount;
+        List<ClipboardEntry> snapshot;
+        long version;
         lock (_gate)
         {
             removedCount = _entries.RemoveAll(e => !e.IsPinned);
@@ -142,11 +180,51 @@ public sealed class ClipboardHistoryStore
             {
                 return 0;
             }
-            SaveToDisk();
+            version = ++_version;
+            snapshot = _entries.ToList();
         }
 
+        QueueOrSaveSnapshot(snapshot, version);
         Changed?.Invoke(this, EventArgs.Empty);
         return removedCount;
+    }
+
+    public void Flush()
+    {
+        List<ClipboardEntry>? snapshot = null;
+        long version = 0;
+        lock (_saveStateGate)
+        {
+            _debounceCts?.Cancel();
+            _debounceCts?.Dispose();
+            _debounceCts = null;
+
+            if (_pendingSnapshot is not null && _pendingVersion > _flushedVersion)
+            {
+                snapshot = _pendingSnapshot;
+                version = _pendingVersion;
+                _pendingSnapshot = null;
+            }
+        }
+
+        if (snapshot is not null)
+        {
+            WriteSnapshotToDisk(snapshot, version);
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_saveStateGate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+        }
+
+        Flush();
     }
 
     private void TrimUnpinnedOverflow(int maxUnpinnedItems)
@@ -189,57 +267,126 @@ public sealed class ClipboardHistoryStore
         }
     }
 
-    private void SaveToDisk()
+    private void QueueOrSaveSnapshot(List<ClipboardEntry> snapshot, long version)
     {
-        try
+        if (_persistDebounce <= TimeSpan.Zero)
         {
-            var dir = Path.GetDirectoryName(_storePath);
-            if (!string.IsNullOrWhiteSpace(dir))
+            WriteSnapshotToDisk(snapshot, version);
+            return;
+        }
+
+        CancellationToken token;
+        lock (_saveStateGate)
+        {
+            if (_disposed)
             {
-                Directory.CreateDirectory(dir);
+                return;
             }
 
-            var plaintext = JsonSerializer.SerializeToUtf8Bytes(_entries, JsonOptions);
-            var encrypted = _crypto.Protect(plaintext);
+            _pendingSnapshot = snapshot;
+            _pendingVersion = version;
+            _debounceCts?.Cancel();
+            _debounceCts?.Dispose();
+            _debounceCts = new CancellationTokenSource();
+            token = _debounceCts.Token;
+        }
 
-            var tempPath = $"{_storePath}.{Guid.NewGuid():N}.tmp";
+        var delay = _persistDebounce;
+        _ = Task.Run(async () =>
+        {
             try
             {
-                File.WriteAllBytes(tempPath, encrypted);
-                for (var attempt = 1; attempt <= 5; attempt++)
-                {
-                    try
-                    {
-                        File.Move(tempPath, _storePath, overwrite: true);
-                        break;
-                    }
-                    catch (IOException) when (attempt < 5)
-                    {
-                        Thread.Sleep(8 * attempt);
-                    }
-                    catch (UnauthorizedAccessException) when (attempt < 5)
-                    {
-                        Thread.Sleep(8 * attempt);
-                    }
-                }
+                await Task.Delay(delay, token).ConfigureAwait(false);
+                FlushVersion(version);
             }
-            finally
+            catch (OperationCanceledException)
             {
-                if (File.Exists(tempPath))
+            }
+            catch
+            {
+            }
+        });
+    }
+
+    private void FlushVersion(long minVersion)
+    {
+        List<ClipboardEntry>? snapshot = null;
+        long version = 0;
+        lock (_saveStateGate)
+        {
+            if (_disposed || _pendingSnapshot is null || _pendingVersion < minVersion || _pendingVersion <= _flushedVersion)
+            {
+                return;
+            }
+
+            snapshot = _pendingSnapshot;
+            version = _pendingVersion;
+            _pendingSnapshot = null;
+        }
+
+        WriteSnapshotToDisk(snapshot, version);
+    }
+
+    private void WriteSnapshotToDisk(List<ClipboardEntry> snapshot, long version)
+    {
+        lock (_ioGate)
+        {
+            if (version <= _flushedVersion)
+            {
+                return;
+            }
+
+            try
+            {
+                var dir = Path.GetDirectoryName(_storePath);
+                if (!string.IsNullOrWhiteSpace(dir))
                 {
-                    try
+                    Directory.CreateDirectory(dir);
+                }
+
+                var plaintext = JsonSerializer.SerializeToUtf8Bytes(snapshot, JsonOptions);
+                var encrypted = _crypto.Protect(plaintext);
+
+                var tempPath = $"{_storePath}.{Guid.NewGuid():N}.tmp";
+                try
+                {
+                    File.WriteAllBytes(tempPath, encrypted);
+                    for (var attempt = 1; attempt <= 5; attempt++)
                     {
-                        File.Delete(tempPath);
+                        try
+                        {
+                            File.Move(tempPath, _storePath, overwrite: true);
+                            _flushedVersion = Math.Max(_flushedVersion, version);
+                            break;
+                        }
+                        catch (IOException) when (attempt < 5)
+                        {
+                            Thread.Sleep(8 * attempt);
+                        }
+                        catch (UnauthorizedAccessException) when (attempt < 5)
+                        {
+                            Thread.Sleep(8 * attempt);
+                        }
                     }
-                    catch
+                }
+                finally
+                {
+                    if (File.Exists(tempPath))
                     {
+                        try
+                        {
+                            File.Delete(tempPath);
+                        }
+                        catch
+                        {
+                        }
                     }
                 }
             }
-        }
-        catch
-        {
-            // Keep running cleanly in-memory if disk write is blocked transiently.
+            catch
+            {
+                // Keep running cleanly in-memory if disk write is blocked transiently.
+            }
         }
     }
 
