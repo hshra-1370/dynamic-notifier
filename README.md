@@ -31,9 +31,9 @@
 - Animated multi-bar waveform scrubber and expandable **LRCLIB** timed lyrics drawer with click-to-seek to any timestamp.
 
 ### 4. Encrypted Local Clipboard History (`DPAPI`)
-- Captures copied **text, links, images, file paths, and pinned snippets** automatically in the background.
-- Encrypted per Windows user account via Windows **DPAPI** (`ProtectedData`) in `%LocalAppData%\DynamicNotifier\clipboard.dat`.
-- Automatically filters sensitive entries from password managers (`ClipboardFilter`) and lets you search/filter (`All`, `Text`, `Links`, `Images`, `Files`, `Snippets`).
+- Captures copied **text, links, images, file paths, and pinned snippets** automatically in the background (with off-UI-thread PNG thumbnail encoding and serialized stream lifecycle handling).
+- Encrypted per Windows user account via Windows **DPAPI** (`ProtectedData`) in `%LocalAppData%\DynamicNotifier\clipboard.dat` using versioned, debounced background persistence so rapid copies never stall UI animations.
+- Automatically filters sensitive entries from password managers (`ClipboardFilter`), reconciles carousel cards incrementally with bounded thumbnail decoding (`DecodePixelWidth`), and lets you search/filter (`All`, `Text`, `Links`, `Images`, `Files`, `Snippets`).
 
 ### 5. Top-Edge System Flyouts, Notifications & Privacy Indicators
 - **Notification Hub & OSD Replacement**: Surfaces Windows toast notifications and redirected external desktop popups (such as Sheed Notification) at the top island banner and feed tab with optional suppression of native bottom-right toast popups and the default Windows volume popup (`VolumeKeyHook` + `SystemOverlaySuppressor` + `ExternalOverlayNotificationService`).
@@ -43,9 +43,10 @@
 - Vertical **Brightness** & **Master Volume** drag/scroll glass capsules plus a **3x2 Quick Action Grid** (**Wi-Fi**, **Bluetooth**, **Night Light**, **Focus**, **Mute**, and **Battery** on laptops / **Live Wallpaper** on desktop PCs) and a **Power Mode** switcher (`Battery` / `Balanced` / `Performance`).
 - **Desktop-Friendly Configurable Layout**: Inside **Settings -> Flyouts & Privacy -> Control Center (Quick Controls)**, you can individually hide the **Brightness Slider** (avoids unused `N/A` on external desktop monitors) and/or **Power Mode Bar**—and the Volume capsule & quick toggle tiles automatically expand horizontally and vertically into the reclaimed space.
 
-### 7. Live HDR / 10-Bit Video Wallpaper with Real-Time Color Grading
-- Borderless background desktop video host (`WallpaperWindow` + `DesktopWallpaperHost`) that plays local MP4/MKV videos continuously behind desktop icons, even when other windows are open in the foreground.
-- Supports real-time color grading right inside Settings: **Hue (`-180°..+180°`)**, **Grayscale**, **Saturation**, **Brightness**, **Contrast**, and **Red / Green / Blue** channel levels, plus one-click presets.
+### 7. Live Video Wallpaper with Occlusion Pause & Real-Time Color Grading
+- Borderless background desktop video host (`WallpaperWindow` + `DesktopWallpaperHost`) that plays local MP4/MKV videos behind desktop icons via a single hardware-accelerated `MediaPlayer` FrameServer loop.
+- Automatically pauses decoding and GPU rendering whenever an opaque maximized/fullscreen window covers the monitor work area (`DesktopVisibilityDetector.InspectMonitorVisibility`), resuming immediately when the desktop is uncovered.
+- Supports real-time Win2D GPU color grading right inside Settings: **Hue (`-180°..+180°`)**, **Grayscale**, **Saturation**, **Brightness**, **Contrast**, and **Red / Green / Blue** channel levels, plus one-click presets.
 
 ### 8. AI Coding Agents Monitor, Capture Tools & Localhost CLI/HTTP API
 - Monitors active/idle local AI coding tools automatically (**Claude Code**, **Codex CLI**, **Gemini CLI**, **Aider**, **Goose Agent**, **OpenCode**, **Copilot CLI**, **Antigravity Agent**, **Cursor**, **Windsurf**).
@@ -128,7 +129,7 @@ npm install
 npm run build
 cd ..\..
 
-# 3. Run unit tests (67 tests in NotchIsland.Core.Tests)
+# 3. Run unit tests (68 tests in NotchIsland.Core.Tests)
 dotnet test tests\NotchIsland.Core.Tests\NotchIsland.Core.Tests.csproj -c Release
 
 # 4. Build or run the desktop app directly
@@ -188,7 +189,10 @@ dynamic-notifier/
 - **Automatic Topmost Z-Order Preservation**: Re-asserts `HWND_TOPMOST` without stealing focus (`SWP_NOACTIVATE`) on show, screen capture/snip restore, display changes, and whenever an external window overlaps the visible pill (`EnsureTopmost` & `FindObscuringWindowAbove`).
 - **External Desktop Popup Redirection**: Added `ExternalOverlayNotificationService`, `ExternalNotificationFormatter`, and the `RedirectExternalNotificationPopups` setting/toggle to capture external bottom-right popup alerts (such as Sheed Notification) into the Dynamic Island feed and dismiss the overlay window.
 - **Responsive Typography & Borderless Glass Shell**: Added global font family/size scaling (`FontFamily`, `FontSize`) across collapsed/expanded views and borderless interior Liquid Glass sheen without outer strokes.
-- **Continuous Live Video Wallpaper**: Live video wallpaper now plays continuously behind open windows (`PauseWallpaperWhenCovered` setting removed).
+- **Smart Occlusion-Aware Live Wallpaper**: Upgraded `WallpaperWindow` to a single native-looping hardware decoder (`RealTimePlayback = false`) paired with single-pass `DesktopVisibilityDetector.InspectMonitorVisibility`, halving VRAM usage and automatically pausing wallpaper GPU decoding (`0%`) while opaque maximized/fullscreen windows cover the monitor work area.
+- **Clipboard Animation Smoothness & Crash Fixes**: Eliminated progressive animation slowdowns and crashes during clipboard usage via versioned debounced background DPAPI persistence (`ClipboardHistoryStore`), off-UI-thread image thumbnail encoding and stream cleanup (`ClipboardMonitorService`), and incremental clipboard card reconciliation with bounded thumbnail decode sizing (`IslandWindow`).
+- **Low-Overhead System Monitors & Backdrop**: Replaced periodic `Process.GetProcesses()` / `Process.GetProcessById` calls with Win32 `Toolhelp32` snapshots (`Win32Native`), deferred `DesktopAcrylicController` resources in `PureBlack` theme (`AlwaysActiveAcrylicBackdrop`), removed global `EVENT_OBJECT_LOCATIONCHANGE` WinEvent hook traffic (`SystemOverlaySuppressor`), throttled fallback WPN database polling when `FileSystemWatcher` is active, and adapted idle/hidden island timers.
+- **SMTC & UI Automation Crash Hardening**: Added single-flight async refresh coalescing and null-safe `Controls` access in `SmtcMediaService`, plus `[PreserveSig]` COM signatures and explicit temporary RCW cleanup in `ExternalOverlayNotificationService`.
 - **Screen Recording Scanline Fix**: Fixed inverted frames during MP4 screen recording by using bottom-up DIB capture (`biHeight = height`).
 
 ### v1.1.0
