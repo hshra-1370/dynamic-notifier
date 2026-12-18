@@ -11,6 +11,9 @@ namespace NotchIsland.App.Services;
 /// </summary>
 public sealed class WindowsNotificationService : IDisposable
 {
+    private static readonly string[] StampSuffixes = [string.Empty, "-wal"];
+    private static readonly string[] SnapshotSuffixes = [string.Empty, "-wal", "-shm"];
+
     private readonly string _wpnDir;
     private readonly string _wpnDbPath;
     private readonly string _snapshotDir;
@@ -150,7 +153,8 @@ public sealed class WindowsNotificationService : IDisposable
             {
             }
 
-            _pollTimer = new Timer(_ => PollOnce(forceSnapshot: false), null, 900, 900);
+            var fallbackMs = _watcher is not null ? 4000 : 1200;
+            _pollTimer = new Timer(_ => PollOnce(forceSnapshot: false), null, fallbackMs, fallbackMs);
         });
     }
 
@@ -248,7 +252,7 @@ public sealed class WindowsNotificationService : IDisposable
     private long GetDatabaseChangeStamp()
     {
         long ticks = 0;
-        foreach (var suffix in new[] { string.Empty, "-wal" })
+        foreach (var suffix in StampSuffixes)
         {
             var path = _wpnDbPath + suffix;
             if (File.Exists(path))
@@ -265,7 +269,7 @@ public sealed class WindowsNotificationService : IDisposable
         Directory.CreateDirectory(_snapshotDir);
         var destDb = Path.Combine(_snapshotDir, "wpn_snap.db");
 
-        foreach (var suffix in new[] { string.Empty, "-wal", "-shm" })
+        foreach (var suffix in SnapshotSuffixes)
         {
             var src = _wpnDbPath + suffix;
             var dst = destDb + suffix;

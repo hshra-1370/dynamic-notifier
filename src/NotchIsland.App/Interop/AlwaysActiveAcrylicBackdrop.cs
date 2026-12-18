@@ -85,8 +85,34 @@ public sealed class AlwaysActiveAcrylicBackdrop : TransparentTintBackdrop
 
     public void SetGlassEnabled(bool enabled)
     {
+        if (_isGlassEnabled == enabled)
+        {
+            return;
+        }
+
         _isGlassEnabled = enabled;
-        ApplyMaskOrTransparentToTarget();
+        if (_isGlassEnabled)
+        {
+            EnsureAcrylicController();
+            if (_sysCompositor is not null)
+            {
+                try
+                {
+                    EnsureMaskResources(_sysCompositor);
+                }
+                catch (Exception ex)
+                {
+                    LastMaskError = ex.ToString();
+                }
+            }
+            ApplyMaskOrTransparentToTarget();
+        }
+        else
+        {
+            DisposeAcrylicController();
+            ApplyMaskOrTransparentToTarget();
+            DisposeMaskResources(keepTransparentBrush: true);
+        }
     }
 
     public void UpdateTint(
@@ -121,7 +147,7 @@ public sealed class AlwaysActiveAcrylicBackdrop : TransparentTintBackdrop
             _controller.FallbackColor = FallbackColor;
         }
 
-        if (_sysCompositor is not null)
+        if (_sysCompositor is not null && _isGlassEnabled)
         {
             RefreshLiquidGlassEffectBrush(_sysCompositor, forceRebuild: false);
         }
@@ -180,7 +206,10 @@ public sealed class AlwaysActiveAcrylicBackdrop : TransparentTintBackdrop
         _earDipPx = ear;
         _isNotch = isNotch;
 
-        ApplyGeometryToMask();
+        if (_isGlassEnabled)
+        {
+            ApplyGeometryToMask();
+        }
     }
 
     protected override void OnTargetConnected(ICompositionSupportsSystemBackdrop connectedTarget, XamlRoot xamlRoot)
@@ -193,6 +222,18 @@ public sealed class AlwaysActiveAcrylicBackdrop : TransparentTintBackdrop
         }
 
         _connectedTarget = connectedTarget;
+        if (_isGlassEnabled)
+        {
+            EnsureAcrylicController();
+        }
+    }
+
+    private void EnsureAcrylicController()
+    {
+        if (_connectedTarget is null || _controller is not null || !DesktopAcrylicController.IsSupported())
+        {
+            return;
+        }
 
         _configuration = new SystemBackdropConfiguration
         {
@@ -212,6 +253,20 @@ public sealed class AlwaysActiveAcrylicBackdrop : TransparentTintBackdrop
         _captureProxy = new BackdropCaptureProxy(OnCapturedBrushChanged);
         _controller.AddSystemBackdropTarget(_captureProxy);
         _controller.SetSystemBackdropConfiguration(_configuration);
+    }
+
+    private void DisposeAcrylicController()
+    {
+        if (_controller is not null && _captureProxy is not null)
+        {
+            _controller.RemoveSystemBackdropTarget(_captureProxy);
+        }
+
+        _controller?.Dispose();
+        _controller = null;
+        _configuration = null;
+        _captureProxy = null;
+        _lastSourceBrush = null;
     }
 
     private void EnsureMaskResources(WinComp.Compositor compositor)
@@ -527,7 +582,12 @@ public sealed class AlwaysActiveAcrylicBackdrop : TransparentTintBackdrop
 
         try
         {
-            EnsureMaskResources(sourceBrush.Compositor);
+            _sysCompositor = sourceBrush.Compositor;
+            _transparentBrush ??= _sysCompositor.CreateColorBrush(Color.FromArgb(0, 0, 0, 0));
+            if (_isGlassEnabled)
+            {
+                EnsureMaskResources(_sysCompositor);
+            }
             ApplyMaskOrTransparentToTarget();
             return;
         }
@@ -601,11 +661,15 @@ public sealed class AlwaysActiveAcrylicBackdrop : TransparentTintBackdrop
         IsLiquidGlassShaderActive = false;
     }
 
-    private void DisposeMaskResources()
+    private void DisposeMaskResources(bool keepTransparentBrush = false)
     {
         DisposeGlassEffectResources();
-        _transparentBrush?.Dispose();
-        _transparentBrush = null;
+        if (!keepTransparentBrush)
+        {
+            _transparentBrush?.Dispose();
+            _transparentBrush = null;
+            _sysCompositor = null;
+        }
         _maskBrush?.Dispose();
         _maskBrush = null;
         _maskSurfaceBrush?.Dispose();
@@ -629,7 +693,6 @@ public sealed class AlwaysActiveAcrylicBackdrop : TransparentTintBackdrop
         _maskCanvasDevice = null;
         _maskFillBrush?.Dispose();
         _maskFillBrush = null;
-        _sysCompositor = null;
         _surfaceCapacityWidthPx = 0f;
         _surfaceCapacityHeightPx = 0f;
         _appliedOverlayColor = default;
@@ -638,16 +701,7 @@ public sealed class AlwaysActiveAcrylicBackdrop : TransparentTintBackdrop
 
     protected override void OnTargetDisconnected(ICompositionSupportsSystemBackdrop disconnectedTarget)
     {
-        if (_controller is not null && _captureProxy is not null)
-        {
-            _controller.RemoveSystemBackdropTarget(_captureProxy);
-        }
-
-        _controller?.Dispose();
-        _controller = null;
-        _configuration = null;
-        _captureProxy = null;
-        _lastSourceBrush = null;
+        DisposeAcrylicController();
 
         if (_connectedTarget is not null)
         {

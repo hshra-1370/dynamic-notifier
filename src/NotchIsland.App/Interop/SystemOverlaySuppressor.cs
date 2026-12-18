@@ -12,9 +12,12 @@ namespace NotchIsland.App.Interop;
 public sealed class SystemOverlaySuppressor : IDisposable
 {
     private static readonly uint CurrentPid = (uint)Environment.ProcessId;
+    private static readonly int MonitorInfoSize = Marshal.SizeOf<Win32Native.MONITORINFO>();
+
+    [ThreadStatic]
+    private static StringBuilder? t_scratchBuffer;
     private static readonly uint[] ToastHookEvents =
     [
-        Win32Native.EVENT_OBJECT_LOCATIONCHANGE,
         Win32Native.EVENT_OBJECT_NAMECHANGE,
         Win32Native.EVENT_OBJECT_UNCLOAKED
     ];
@@ -153,7 +156,8 @@ public sealed class SystemOverlaySuppressor : IDisposable
             return;
         }
 
-        var classSb = new StringBuilder(128);
+        var classSb = t_scratchBuffer ??= new StringBuilder(128);
+        classSb.Clear();
         Win32Native.GetClassNameW(hwnd, classSb, classSb.Capacity);
         var className = classSb.ToString();
         if (string.IsNullOrEmpty(className))
@@ -247,7 +251,8 @@ public sealed class SystemOverlaySuppressor : IDisposable
             return false;
         }
 
-        var titleSb = new StringBuilder(128);
+        var titleSb = t_scratchBuffer ??= new StringBuilder(128);
+        titleSb.Clear();
         Win32Native.GetWindowTextW(hwnd, titleSb, titleSb.Capacity);
         var isForeground = Win32Native.GetForegroundWindow() == hwnd;
 
@@ -310,7 +315,7 @@ public sealed class SystemOverlaySuppressor : IDisposable
         }
 
         var monitor = Win32Native.MonitorFromWindow(hwnd, Win32Native.MONITOR_DEFAULTTONEAREST);
-        var mi = new Win32Native.MONITORINFO { cbSize = Marshal.SizeOf<Win32Native.MONITORINFO>() };
+        var mi = new Win32Native.MONITORINFO { cbSize = MonitorInfoSize };
         if (!Win32Native.GetMonitorInfo(monitor, ref mi))
         {
             return false;
@@ -332,7 +337,8 @@ public sealed class SystemOverlaySuppressor : IDisposable
             return false;
         }
 
-        var titleSb = new StringBuilder(128);
+        var titleSb = t_scratchBuffer ??= new StringBuilder(128);
+        titleSb.Clear();
         Win32Native.GetWindowTextW(hwnd, titleSb, titleSb.Capacity);
         var title = titleSb.ToString();
 
@@ -342,7 +348,7 @@ public sealed class SystemOverlaySuppressor : IDisposable
         }
 
         var monitor = Win32Native.MonitorFromWindow(hwnd, Win32Native.MONITOR_DEFAULTTONEAREST);
-        var mi = new Win32Native.MONITORINFO { cbSize = Marshal.SizeOf<Win32Native.MONITORINFO>() };
+        var mi = new Win32Native.MONITORINFO { cbSize = MonitorInfoSize };
         if (!Win32Native.GetMonitorInfo(monitor, ref mi))
         {
             return false;
@@ -391,25 +397,7 @@ public sealed class SystemOverlaySuppressor : IDisposable
             _processNameCache.Clear();
         }
 
-        var name = string.Empty;
-        var handle = Win32Native.OpenProcess(Win32Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-        if (handle != IntPtr.Zero)
-        {
-            try
-            {
-                var sb = new StringBuilder(260);
-                var cap = sb.Capacity;
-                if (Win32Native.QueryFullProcessImageNameW(handle, 0, sb, ref cap) && cap > 0)
-                {
-                    name = Path.GetFileNameWithoutExtension(sb.ToString());
-                }
-            }
-            finally
-            {
-                Win32Native.CloseHandle(handle);
-            }
-        }
-
+        var name = Win32Native.TryGetProcessNameById(pid);
         _processNameCache[pid] = name;
         return name;
     }
