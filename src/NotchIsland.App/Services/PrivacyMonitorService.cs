@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Microsoft.Win32;
 using NotchIsland.App.Interop;
 using NotchIsland.Core.Models;
@@ -167,38 +167,71 @@ public sealed class PrivacyMonitorService : IDisposable
         return next;
     }
 
+    private static readonly int ProcessEntry32Size = Marshal.SizeOf<Win32Native.PROCESSENTRY32W>();
+
     private static (HashSet<string> Names, bool HasVisibleSnippingTool) GetRunningProcessState()
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var hasVisibleSnippingTool = false;
-        try
+        List<uint>? snippingToolPids = null;
+
+        var snapshot = Win32Native.CreateToolhelp32Snapshot(Win32Native.TH32CS_SNAPPROCESS, 0);
+        if (snapshot != IntPtr.Zero && snapshot != Win32Native.INVALID_HANDLE_VALUE)
         {
-            foreach (var proc in Process.GetProcesses())
+            try
             {
-                try
+                var entry = new Win32Native.PROCESSENTRY32W { dwSize = (uint)ProcessEntry32Size };
+                if (Win32Native.Process32FirstW(snapshot, ref entry))
                 {
-                    if (!string.IsNullOrWhiteSpace(proc.ProcessName))
+                    do
                     {
-                        names.Add(proc.ProcessName);
-                        if (proc.ProcessName.Equals("SnippingTool", StringComparison.OrdinalIgnoreCase) &&
-                            proc.MainWindowHandle != IntPtr.Zero &&
-                            Win32Native.IsWindowVisible(proc.MainWindowHandle))
+                        var exe = entry.szExeFile;
+                        if (string.IsNullOrWhiteSpace(exe))
                         {
-                            hasVisibleSnippingTool = true;
+                            continue;
+                        }
+
+                        var baseName = Path.GetFileNameWithoutExtension(exe);
+                        if (!string.IsNullOrWhiteSpace(baseName))
+                        {
+                            names.Add(baseName);
+                            if (baseName.Equals("SnippingTool", StringComparison.OrdinalIgnoreCase))
+                            {
+                                snippingToolPids ??= new List<uint>(2);
+                                snippingToolPids.Add(entry.th32ProcessID);
+                            }
                         }
                     }
-                }
-                catch
-                {
-                }
-                finally
-                {
-                    proc.Dispose();
+                    while (Win32Native.Process32NextW(snapshot, ref entry));
                 }
             }
+            catch
+            {
+            }
+            finally
+            {
+                Win32Native.CloseHandle(snapshot);
+            }
         }
-        catch
+
+        var hasVisibleSnippingTool = false;
+        if (snippingToolPids is not null && snippingToolPids.Count > 0)
         {
+            Win32Native.EnumWindows((hwnd, _) =>
+            {
+                if (!Win32Native.IsWindowVisible(hwnd))
+                {
+                    return true;
+                }
+
+                Win32Native.GetWindowThreadProcessId(hwnd, out var pid);
+                if (snippingToolPids.Contains(pid))
+                {
+                    hasVisibleSnippingTool = true;
+                    return false;
+                }
+
+                return true;
+            }, IntPtr.Zero);
         }
 
         return (names, hasVisibleSnippingTool);

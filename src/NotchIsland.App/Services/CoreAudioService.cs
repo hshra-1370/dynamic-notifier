@@ -381,16 +381,10 @@ public sealed class CoreAudioService : IDisposable
                                                 ctrl2.GetProcessId(out var pid) == 0 &&
                                                 pid != 0)
                                             {
-                                                try
+                                                var procName = Win32Native.TryGetProcessNameById(pid);
+                                                if (!string.IsNullOrWhiteSpace(procName))
                                                 {
-                                                    using var proc = Process.GetProcessById((int)pid);
-                                                    if (!string.IsNullOrWhiteSpace(proc.ProcessName))
-                                                    {
-                                                        results.Add(proc.ProcessName);
-                                                    }
-                                                }
-                                                catch
-                                                {
+                                                    results.Add(procName);
                                                 }
                                             }
                                         }

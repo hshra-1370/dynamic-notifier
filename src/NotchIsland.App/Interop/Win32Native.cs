@@ -65,6 +65,8 @@ internal static class Win32Native
     public const int OBJID_WINDOW = 0;
     public const int CHILDID_SELF = 0;
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const uint TH32CS_SNAPPROCESS = 0x00000002;
+    public static readonly IntPtr INVALID_HANDLE_VALUE = new(-1);
 
     public const uint SWP_NOSIZE = 0x0001;
     public const uint SWP_NOMOVE = 0x0002;
@@ -632,5 +634,68 @@ internal static class Win32Native
         public byte lfPitchAndFamily;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
         public string lfFaceName;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct PROCESSENTRY32W
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public UIntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [ThreadStatic]
+    private static System.Text.StringBuilder? t_processPathBuffer;
+
+    /// <summary>
+    /// Resolves a process base name (without .exe) via OpenProcess + QueryFullProcessImageNameW
+    /// without allocating a System.Diagnostics.Process instance.
+    /// </summary>
+    public static string TryGetProcessNameById(uint pid)
+    {
+        if (pid == 0)
+        {
+            return string.Empty;
+        }
+
+        var handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (handle == IntPtr.Zero)
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            var sb = t_processPathBuffer ??= new System.Text.StringBuilder(260);
+            sb.Clear();
+            var cap = sb.Capacity;
+            if (QueryFullProcessImageNameW(handle, 0, sb, ref cap) && cap > 0)
+            {
+                return Path.GetFileNameWithoutExtension(sb.ToString());
+            }
+        }
+        finally
+        {
+            CloseHandle(handle);
+        }
+
+        return string.Empty;
     }
 }

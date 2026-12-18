@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using NotchIsland.App.Interop;
 using NotchIsland.Core.Models;
 using NotchIsland.Core.Services;
 
@@ -71,18 +73,14 @@ public sealed class AiAgentMonitorService : IDisposable
             var currentPids = new HashSet<int>();
             var grouped = new Dictionary<string, (int Count, bool Active, string? SampleTitle)>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (var proc in Process.GetProcesses())
+            var matchingAgents = CollectMatchingAgentProcesses();
+            foreach (var (pid, desc) in matchingAgents)
             {
+                Process? proc = null;
                 try
                 {
-                    var name = proc.ProcessName;
-                    var desc = MatchDescriptor(name);
-                    if (desc is null)
-                    {
-                        continue;
-                    }
-
-                    currentPids.Add(proc.Id);
+                    proc = Process.GetProcessById(pid);
+                    currentPids.Add(pid);
                     TimeSpan totalCpu;
                     try
                     {
@@ -94,7 +92,7 @@ public sealed class AiAgentMonitorService : IDisposable
                     }
 
                     var isActive = false;
-                    if (_prevSamples.TryGetValue(proc.Id, out var prev))
+                    if (_prevSamples.TryGetValue(pid, out var prev))
                     {
                         var cpuDeltaMs = (totalCpu - prev.Cpu).TotalMilliseconds;
                         var wallMs = Math.Max(200.0, (now - prev.Timestamp).TotalMilliseconds);
@@ -104,7 +102,7 @@ public sealed class AiAgentMonitorService : IDisposable
                         }
                     }
 
-                    _prevSamples[proc.Id] = (totalCpu, now);
+                    _prevSamples[pid] = (totalCpu, now);
 
                     var windowTitle = string.IsNullOrWhiteSpace(proc.MainWindowTitle) ? null : proc.MainWindowTitle.Trim();
                     if (grouped.TryGetValue(desc.DisplayName, out var existing))
@@ -124,7 +122,7 @@ public sealed class AiAgentMonitorService : IDisposable
                 }
                 finally
                 {
-                    proc.Dispose();
+                    proc?.Dispose();
                 }
             }
 
@@ -159,6 +157,54 @@ public sealed class AiAgentMonitorService : IDisposable
         catch
         {
         }
+    }
+
+    private static List<(int Pid, AgentDescriptor Descriptor)> CollectMatchingAgentProcesses()
+    {
+        var matches = new List<(int, AgentDescriptor)>();
+        var snap = Win32Native.CreateToolhelp32Snapshot(Win32Native.TH32CS_SNAPPROCESS, 0);
+        if (snap == IntPtr.Zero || snap == Win32Native.INVALID_HANDLE_VALUE)
+        {
+            return matches;
+        }
+
+        try
+        {
+            var entry = new Win32Native.PROCESSENTRY32W
+            {
+                dwSize = (uint)Marshal.SizeOf<Win32Native.PROCESSENTRY32W>()
+            };
+
+            if (!Win32Native.Process32FirstW(snap, ref entry))
+            {
+                return matches;
+            }
+
+            do
+            {
+                var exeName = entry.szExeFile;
+                if (string.IsNullOrEmpty(exeName))
+                {
+                    continue;
+                }
+
+                var procName = exeName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                    ? exeName[..^4]
+                    : exeName;
+                var desc = MatchDescriptor(procName);
+                if (desc is not null)
+                {
+                    matches.Add(((int)entry.th32ProcessID, desc));
+                }
+            }
+            while (Win32Native.Process32NextW(snap, ref entry));
+        }
+        finally
+        {
+            Win32Native.CloseHandle(snap);
+        }
+
+        return matches;
     }
 
     private static AgentDescriptor? MatchDescriptor(string processName)
