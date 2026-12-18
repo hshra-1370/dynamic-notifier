@@ -13,10 +13,13 @@ public sealed class SmtcMediaService : IDisposable
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private GlobalSystemMediaTransportControlsSessionManager? _manager;
     private GlobalSystemMediaTransportControlsSession? _activeSession;
+    private int _pendingSessionRefresh;
+    private int _pendingTrackRefresh;
+    private int _drainLoopRunning;
     private string? _lastThumbnailTrackKey;
     private byte[]? _lastThumbnailBytes;
     private AlbumPalette _lastPalette = AlbumPalette.Default;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public event EventHandler<MediaTrackInfo>? TrackChanged;
 
@@ -107,38 +110,111 @@ public sealed class SmtcMediaService : IDisposable
 
     private void OnSessionsUpdated(GlobalSystemMediaTransportControlsSessionManager sender, object args)
     {
-        _ = RefreshSessionAsync();
-    }
-
-    private void OnSessionPropertyChanged(GlobalSystemMediaTransportControlsSession sender, object args)
-    {
-        _ = RefreshTrackStateAsync(sender);
-    }
-
-    private async Task RefreshSessionAsync()
-    {
-        if (_disposed || _manager is null)
+        if (_disposed)
         {
             return;
         }
 
-        await _refreshGate.WaitAsync();
+        Interlocked.Exchange(ref _pendingSessionRefresh, 1);
+        ScheduleRefreshDrain();
+    }
+
+    private void OnSessionPropertyChanged(GlobalSystemMediaTransportControlsSession sender, object args)
+    {
+        if (_disposed || !ReferenceEquals(sender, _activeSession))
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref _pendingTrackRefresh, 1);
+        ScheduleRefreshDrain();
+    }
+
+    private void ScheduleRefreshDrain()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _drainLoopRunning, 1, 0) == 0)
+        {
+            _ = DrainRefreshesAsync();
+        }
+    }
+
+    private Task RefreshSessionAsync()
+    {
+        if (_disposed || _manager is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        Interlocked.Exchange(ref _pendingSessionRefresh, 1);
+        return DrainRefreshesAsync();
+    }
+
+    private async Task DrainRefreshesAsync()
+    {
         try
         {
-            var next = PickPreferredSession(_manager);
-            if (!ReferenceEquals(next, _activeSession))
+            await _refreshGate.WaitAsync().ConfigureAwait(false);
+            try
             {
-                DetachSession(_activeSession);
-                _activeSession = next;
-                AttachSession(_activeSession);
+                while (!_disposed && _manager is not null)
+                {
+                    var needSession = Interlocked.Exchange(ref _pendingSessionRefresh, 0) != 0;
+                    var needTrack = Interlocked.Exchange(ref _pendingTrackRefresh, 0) != 0;
+                    if (!needSession && !needTrack)
+                    {
+                        break;
+                    }
+
+                    if (needSession)
+                    {
+                        GlobalSystemMediaTransportControlsSession? next = null;
+                        try
+                        {
+                            next = PickPreferredSession(_manager);
+                        }
+                        catch
+                        {
+                        }
+
+                        if (!ReferenceEquals(next, _activeSession))
+                        {
+                            DetachSession(_activeSession);
+                            _activeSession = next;
+                            AttachSession(_activeSession);
+                            needTrack = true;
+                        }
+                    }
+
+                    if (needTrack && !_disposed)
+                    {
+                        await RefreshTrackStateAsync(_activeSession).ConfigureAwait(false);
+                    }
+                }
             }
+            finally
+            {
+                _refreshGate.Release();
+            }
+        }
+        catch
+        {
         }
         finally
         {
-            _refreshGate.Release();
+            Interlocked.Exchange(ref _drainLoopRunning, 0);
+            // Catch events that arrived between loop exit and clearing _drainLoopRunning.
+            if (!_disposed &&
+                _manager is not null &&
+                (Volatile.Read(ref _pendingSessionRefresh) != 0 || Volatile.Read(ref _pendingTrackRefresh) != 0))
+            {
+                ScheduleRefreshDrain();
+            }
         }
-
-        await RefreshTrackStateAsync(_activeSession);
     }
 
     private async Task RefreshTrackStateAsync(GlobalSystemMediaTransportControlsSession? session)
@@ -158,7 +234,13 @@ public sealed class SmtcMediaService : IDisposable
         try
         {
             var mediaProps = await session.TryGetMediaPropertiesAsync();
+            if (_disposed || !ReferenceEquals(session, _activeSession))
+            {
+                return;
+            }
+
             var playback = session.GetPlaybackInfo();
+            var controls = playback?.Controls;
             var timeline = session.GetTimelineProperties();
 
             var title = mediaProps?.Title?.Trim() ?? string.Empty;
@@ -173,15 +255,23 @@ public sealed class SmtcMediaService : IDisposable
             if (!string.Equals(draftKey, _lastThumbnailTrackKey, StringComparison.Ordinal) || _lastThumbnailBytes is null)
             {
                 thumbBytes = await ReadThumbnailBytesAsync(mediaProps?.Thumbnail);
+                if (_disposed)
+                {
+                    return;
+                }
                 palette = await BitmapColorExtractor.ExtractPaletteAsync(thumbBytes);
                 _lastThumbnailTrackKey = draftKey;
                 _lastThumbnailBytes = thumbBytes;
                 _lastPalette = palette;
             }
 
-            var updatedAt = timeline.LastUpdatedTime == default
+            var updatedAt = timeline is null || timeline.LastUpdatedTime == default
                 ? DateTimeOffset.UtcNow
                 : timeline.LastUpdatedTime;
+            var position = timeline?.Position ?? TimeSpan.Zero;
+            var duration = timeline is null
+                ? TimeSpan.Zero
+                : (timeline.EndTime > TimeSpan.Zero ? timeline.EndTime : timeline.MaxSeekTime);
 
             var track = new MediaTrackInfo
             {
@@ -190,14 +280,14 @@ public sealed class SmtcMediaService : IDisposable
                 AlbumTitle = album,
                 SourceAppId = sourceAppId,
                 SourceAppName = MapFriendlySourceName(sourceAppId),
-                PlaybackState = MapPlaybackState(playback.PlaybackStatus),
-                Position = timeline.Position,
-                Duration = timeline.EndTime > TimeSpan.Zero ? timeline.EndTime : timeline.MaxSeekTime,
+                PlaybackState = playback is not null ? MapPlaybackState(playback.PlaybackStatus) : MediaPlaybackState.Closed,
+                Position = position,
+                Duration = duration,
                 TimelineUpdatedAt = updatedAt,
-                CanPlayPause = playback.Controls.IsPlayEnabled || playback.Controls.IsPauseEnabled,
-                CanNext = playback.Controls.IsNextEnabled,
-                CanPrevious = playback.Controls.IsPreviousEnabled,
-                CanSeek = playback.Controls.IsPlaybackPositionEnabled,
+                CanPlayPause = controls is not null && (controls.IsPlayEnabled || controls.IsPauseEnabled),
+                CanNext = controls?.IsNextEnabled ?? false,
+                CanPrevious = controls?.IsPreviousEnabled ?? false,
+                CanSeek = controls?.IsPlaybackPositionEnabled ?? false,
                 ThumbnailBytes = thumbBytes,
                 Palette = palette
             };
@@ -217,7 +307,7 @@ public sealed class SmtcMediaService : IDisposable
         var current = manager.GetCurrentSession();
         if (current is not null)
         {
-            var status = current.GetPlaybackInfo().PlaybackStatus;
+            var status = current.GetPlaybackInfo()?.PlaybackStatus;
             if (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
             {
                 return current;
@@ -227,7 +317,7 @@ public sealed class SmtcMediaService : IDisposable
         var sessions = manager.GetSessions();
         foreach (var candidate in sessions)
         {
-            if (candidate.GetPlaybackInfo().PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
+            if (candidate.GetPlaybackInfo()?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
             {
                 return candidate;
             }
@@ -338,7 +428,5 @@ public sealed class SmtcMediaService : IDisposable
             _manager.SessionsChanged -= OnSessionsUpdated;
             _manager = null;
         }
-
-        _refreshGate.Dispose();
     }
 }
