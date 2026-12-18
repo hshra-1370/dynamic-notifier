@@ -6,8 +6,8 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using NotchIsland.App.Interop;
 using NotchIsland.Core.Services;
+using Windows.Foundation;
 using Windows.Graphics.DirectX;
-using Windows.Graphics.Imaging;
 using Windows.Media.Core;
 using Windows.Media.Playback;
 using WinRT.Interop;
@@ -15,21 +15,23 @@ using WinRT.Interop;
 namespace NotchIsland.App.Views;
 
 /// <summary>
-/// Hardware-accelerated Win2D + MediaFoundation FrameServer video surface (HDR / 10-bit capable)
-/// with dual pre-rolled ping-pong looping and real-time GPU color spectrum grading (grayscale + R/G/B gains).
+/// Hardware-accelerated Win2D + MediaFoundation FrameServer video surface
+/// with single-decoder native looping, pause-on-occlusion, and real-time GPU color grading.
 /// </summary>
 public sealed partial class WallpaperWindow : Window
 {
     private readonly IntPtr _monitorRefHwnd;
     private readonly DispatcherQueue _dispatcher;
-    private readonly DispatcherQueueTimer _loopTimer;
     private readonly object _renderLock = new();
 
-    private readonly MediaPlayer?[] _players = new MediaPlayer?[2];
-    private readonly MediaSource?[] _sources = new MediaSource?[2];
-    private readonly bool[] _warming = new bool[2];
-    private readonly bool[] _warmed = new bool[2];
-    private readonly bool[] _pendingWarmAfterSeek = new bool[2];
+    private MediaPlayer? _player;
+    private MediaPlaybackSession? _session;
+    private MediaSource? _source;
+    private TypedEventHandler<MediaPlayer, object>? _mediaOpenedHandler;
+    private TypedEventHandler<MediaPlayer, object>? _videoFrameHandler;
+    private int _cachedVideoWidth;
+    private int _cachedVideoHeight;
+    private bool _warming;
 
     private CanvasDevice? _canvasDevice;
     private CanvasSwapChain? _swapChain;
@@ -38,11 +40,9 @@ public sealed partial class WallpaperWindow : Window
 
     private string _loadedPath = string.Empty;
     private bool _attached;
-    private bool _isPlaying;
+    private volatile bool _isPlaying;
     private bool _muteAudio = true;
-    private bool _closed;
-    private volatile int _activeSlot;
-    private DateTimeOffset _lastSwapAt = DateTimeOffset.MinValue;
+    private volatile bool _closed;
 
     private bool _isIdentityColor = true;
     private bool _hasRenderedAtLeastOnce;
@@ -80,27 +80,21 @@ public sealed partial class WallpaperWindow : Window
 
         InitializeCanvasDevice();
 
-        for (var slot = 0; slot < 2; slot++)
+        _player = new MediaPlayer
         {
-            var capturedSlot = slot;
-            var player = new MediaPlayer
-            {
-                IsVideoFrameServerEnabled = true,
-                RealTimePlayback = true,
-                IsLoopingEnabled = false,
-                AutoPlay = false,
-                IsMuted = true
-            };
-            player.MediaOpened += (_, _) => _dispatcher.TryEnqueue(() => OnPlayerMediaOpened(capturedSlot));
-            player.MediaEnded += (_, _) => _dispatcher.TryEnqueue(() => OnPlayerMediaEnded(capturedSlot));
-            player.PlaybackSession.SeekCompleted += (_, _) => _dispatcher.TryEnqueue(() => OnPlayerSeekCompleted(capturedSlot));
-            player.VideoFrameAvailable += (sender, _) => OnVideoFrameAvailable(capturedSlot, sender);
-            _players[slot] = player;
-        }
+            IsVideoFrameServerEnabled = true,
+            RealTimePlayback = false,
+            IsLoopingEnabled = true,
+            AutoPlay = false,
+            IsMuted = true
+        };
+        _session = _player.PlaybackSession;
 
-        _loopTimer = _dispatcher.CreateTimer();
-        _loopTimer.Interval = TimeSpan.FromMilliseconds(25);
-        _loopTimer.Tick += (_, _) => CheckLoopBoundary();
+        _mediaOpenedHandler = (_, _) => _dispatcher.TryEnqueue(OnPlayerMediaOpened);
+        _videoFrameHandler = (sender, _) => OnVideoFrameAvailable(sender);
+
+        _player.MediaOpened += _mediaOpenedHandler;
+        _player.VideoFrameAvailable += _videoFrameHandler;
 
         Closed += OnWallpaperClosed;
     }
@@ -164,17 +158,14 @@ public sealed partial class WallpaperWindow : Window
             contrastPercent);
 
         _muteAudio = mute;
-        for (var i = 0; i < 2; i++)
+        if (_player is not null)
         {
-            if (_players[i] is { } p)
-            {
-                p.IsMuted = i == _activeSlot ? _muteAudio : true;
-            }
+            _player.IsMuted = _muteAudio;
         }
 
         if (!string.Equals(_loadedPath, videoPath, StringComparison.OrdinalIgnoreCase))
         {
-            LoadVideoOnBothPlayers(videoPath);
+            LoadVideo(videoPath);
         }
 
         SetPlaybackActive(shouldPlay);
@@ -264,41 +255,29 @@ public sealed partial class WallpaperWindow : Window
 
     public void SetPlaybackActive(bool active)
     {
-        if (_closed)
-        {
-            return;
-        }
-
-        var activePlayer = _players[_activeSlot];
-        if (activePlayer is null)
+        if (_closed || _player is null)
         {
             return;
         }
 
         if (active && !_isPlaying)
         {
-            activePlayer.IsMuted = _muteAudio;
-            activePlayer.Play();
+            _warming = false;
+            _player.IsMuted = _muteAudio;
+            _player.Play();
             _isPlaying = true;
-            if (!activePlayer.IsLoopingEnabled)
-            {
-                _loopTimer.Start();
-            }
         }
         else if (!active && _isPlaying)
         {
-            _loopTimer.Stop();
-            for (var i = 0; i < 2; i++)
-            {
-                try
-                {
-                    _players[i]?.Pause();
-                }
-                catch
-                {
-                }
-            }
             _isPlaying = false;
+            _warming = false;
+            try
+            {
+                _player.Pause();
+            }
+            catch
+            {
+            }
         }
     }
 
@@ -430,12 +409,13 @@ public sealed partial class WallpaperWindow : Window
         }
     }
 
-    private void LoadVideoOnBothPlayers(string videoPath)
+    private void LoadVideo(string videoPath)
     {
-        _loopTimer.Stop();
         _loadedPath = videoPath;
         _isPlaying = false;
-        _activeSlot = 0;
+        _warming = false;
+        Volatile.Write(ref _cachedVideoWidth, 0);
+        Volatile.Write(ref _cachedVideoHeight, 0);
 
         lock (_renderLock)
         {
@@ -444,102 +424,65 @@ public sealed partial class WallpaperWindow : Window
             _videoFrameTarget = null;
         }
 
-        var uri = new Uri(videoPath);
-        for (var i = 0; i < 2; i++)
+        if (_player is null)
         {
-            var player = _players[i];
-            if (player is null)
+            return;
+        }
+
+        _player.Pause();
+        _player.IsLoopingEnabled = true;
+        _player.IsMuted = _muteAudio;
+
+        _source?.Dispose();
+        _source = MediaSource.CreateFromUri(new Uri(videoPath));
+        _player.Source = _source;
+    }
+
+    private void OnPlayerMediaOpened()
+    {
+        if (_closed || _player is null || _session is null)
+        {
+            return;
+        }
+
+        var vw = (int)_session.NaturalVideoWidth;
+        var vh = (int)_session.NaturalVideoHeight;
+        if (vw > 0 && vh > 0)
+        {
+            Volatile.Write(ref _cachedVideoWidth, vw);
+            Volatile.Write(ref _cachedVideoHeight, vh);
+        }
+
+        if (_isPlaying)
+        {
+            if (_session.PlaybackState != MediaPlaybackState.Playing)
             {
-                continue;
+                _player.IsMuted = _muteAudio;
+                _player.Play();
             }
+            return;
+        }
 
-            _warming[i] = false;
-            _warmed[i] = false;
-            _pendingWarmAfterSeek[i] = false;
-            player.Pause();
-            player.IsLoopingEnabled = false;
-            player.IsMuted = i == 0 ? _muteAudio : true;
-
-            _sources[i]?.Dispose();
-            _sources[i] = MediaSource.CreateFromUri(uri);
-            player.Source = _sources[i];
+        if (!_hasRenderedAtLeastOnce && !_warming)
+        {
+            // Decode and present frame 0 once so paused startup displays the wallpaper immediately.
+            _warming = true;
+            _player.IsMuted = true;
+            _player.Play();
         }
     }
 
-    private void OnPlayerMediaOpened(int slot)
+    private void OnVideoFrameAvailable(MediaPlayer sender)
     {
         if (_closed)
         {
             return;
         }
 
-        var player = _players[slot];
-        if (player is null)
+        if (_warming)
         {
-            return;
-        }
-
-        var duration = player.PlaybackSession.NaturalDuration;
-        if (slot == _activeSlot && duration > TimeSpan.Zero && duration < TimeSpan.FromMilliseconds(450))
-        {
-            // Very short clips (<450ms) loop natively on slot 0 without dual seek racing.
-            player.IsLoopingEnabled = true;
-            _loopTimer.Stop();
-            if (_isPlaying && player.PlaybackSession.PlaybackState != MediaPlaybackState.Playing)
-            {
-                player.IsMuted = _muteAudio;
-                player.Play();
-            }
-            return;
-        }
-
-        if (slot == _activeSlot && _isPlaying)
-        {
-            if (player.PlaybackSession.PlaybackState != MediaPlaybackState.Playing)
-            {
-                player.IsMuted = _muteAudio;
-                player.Play();
-            }
-            return;
-        }
-
-        if (((slot != _activeSlot && !_warmed[slot]) || (slot == _activeSlot && !_isPlaying && !_hasRenderedAtLeastOnce)) && !_warming[slot])
-        {
-            // Pre-decode frame 0 so standby loop handoff or paused startup never shows a blank black frame.
-            _warming[slot] = true;
-            player.IsMuted = true;
-            player.Play();
-        }
-    }
-
-    private void OnPlayerSeekCompleted(int slot)
-    {
-        if (_closed || slot == _activeSlot || !_pendingWarmAfterSeek[slot])
-        {
-            return;
-        }
-
-        _pendingWarmAfterSeek[slot] = false;
-        if (_players[slot] is { Source: not null } standby)
-        {
-            _warming[slot] = true;
-            standby.IsMuted = true;
-            standby.Play();
-        }
-    }
-
-    private void OnVideoFrameAvailable(int slot, MediaPlayer sender)
-    {
-        if (_closed)
-        {
-            return;
-        }
-
-        if (_warming[slot])
-        {
-            _warming[slot] = false;
-            _warmed[slot] = true;
-            if (slot == _activeSlot && !_isPlaying && !_hasRenderedAtLeastOnce)
+            _warming = false;
+            if (!_isPlaying)
             {
                 try
                 {
@@ -555,20 +498,14 @@ public sealed partial class WallpaperWindow : Window
                 catch
                 {
                 }
-            }
-            if (slot != _activeSlot || !_isPlaying)
-            {
+
                 _dispatcher.TryEnqueue(() =>
                 {
-                    if (_closed || (slot == _activeSlot && _isPlaying))
-                    {
-                        return;
-                    }
-                    if (_players[slot] is { } standby)
+                    if (!_closed && !_isPlaying && _player is not null)
                     {
                         try
                         {
-                            standby.Pause();
+                            _player.Pause();
                         }
                         catch
                         {
@@ -579,12 +516,10 @@ public sealed partial class WallpaperWindow : Window
             }
         }
 
-        if (slot != _activeSlot)
+        if (!_isPlaying)
         {
             return;
         }
-
-        _warmed[slot] = true;
 
         try
         {
@@ -629,23 +564,41 @@ public sealed partial class WallpaperWindow : Window
 
         if (sourcePlayer is not null)
         {
-            var session = sourcePlayer.PlaybackSession;
-            var vw = (int)session.NaturalVideoWidth;
-            var vh = (int)session.NaturalVideoHeight;
+            var vw = Volatile.Read(ref _cachedVideoWidth);
+            var vh = Volatile.Read(ref _cachedVideoHeight);
+            if (vw <= 0 || vh <= 0)
+            {
+                var session = _session ?? sourcePlayer.PlaybackSession;
+                vw = (int)session.NaturalVideoWidth;
+                vh = (int)session.NaturalVideoHeight;
+                if (vw > 0 && vh > 0)
+                {
+                    Volatile.Write(ref _cachedVideoWidth, vw);
+                    Volatile.Write(ref _cachedVideoHeight, vh);
+                }
+            }
             if (vw <= 0 || vh <= 0)
             {
                 return;
             }
 
+            // GPU-scale 4K/oversized frames down to monitor swapchain pixel dimensions while preserving aspect ratio.
+            var dpiScale = Math.Max(1.0, _swapChainDpi / 96.0);
+            var targetPanelPxW = Math.Max(1.0, _swapChainWidthDip * dpiScale);
+            var targetPanelPxH = Math.Max(1.0, _swapChainHeightDip * dpiScale);
+            var coverScale = Math.Max(targetPanelPxW / vw, targetPanelPxH / vh);
+            var copyW = coverScale < 1.0 ? Math.Max(1, (int)Math.Ceiling(vw * coverScale)) : vw;
+            var copyH = coverScale < 1.0 ? Math.Max(1, (int)Math.Ceiling(vh * coverScale)) : vh;
+
             if (_videoFrameTarget is null ||
-                (int)_videoFrameTarget.SizeInPixels.Width != vw ||
-                (int)_videoFrameTarget.SizeInPixels.Height != vh)
+                (int)_videoFrameTarget.SizeInPixels.Width != copyW ||
+                (int)_videoFrameTarget.SizeInPixels.Height != copyH)
             {
                 _videoFrameTarget?.Dispose();
                 _videoFrameTarget = new CanvasRenderTarget(
                     _canvasDevice,
-                    vw,
-                    vh,
+                    copyW,
+                    copyH,
                     96f,
                     DirectXPixelFormat.B8G8R8A8UIntNormalized,
                     CanvasAlphaMode.Premultiplied);
@@ -688,98 +641,6 @@ public sealed partial class WallpaperWindow : Window
         _swapChain.Present(0);
     }
 
-    private void CheckLoopBoundary()
-    {
-        if (_closed || !_isPlaying)
-        {
-            return;
-        }
-
-        var active = _players[_activeSlot];
-        if (active is null || active.IsLoopingEnabled)
-        {
-            return;
-        }
-
-        var duration = active.PlaybackSession.NaturalDuration;
-        if (duration < TimeSpan.FromMilliseconds(450))
-        {
-            return;
-        }
-
-        var pos = active.PlaybackSession.Position;
-        if (pos >= duration - TimeSpan.FromMilliseconds(65))
-        {
-            SwapToStandbyAndRewindOld();
-        }
-    }
-
-    private void OnPlayerMediaEnded(int slot)
-    {
-        if (_closed || !_isPlaying || slot != _activeSlot)
-        {
-            return;
-        }
-
-        var active = _players[slot];
-        if (active is null || active.IsLoopingEnabled)
-        {
-            return;
-        }
-
-        SwapToStandbyAndRewindOld();
-    }
-
-    private void SwapToStandbyAndRewindOld()
-    {
-        var now = DateTimeOffset.UtcNow;
-        if ((now - _lastSwapAt).TotalMilliseconds < 220)
-        {
-            return;
-        }
-        _lastSwapAt = now;
-
-        var oldSlot = _activeSlot;
-        var nextSlot = 1 - oldSlot;
-        var oldPlayer = _players[oldSlot];
-        var nextPlayer = _players[nextSlot];
-
-        if (nextPlayer is not null && nextPlayer.Source is not null && _warmed[nextSlot])
-        {
-            _activeSlot = nextSlot;
-            nextPlayer.IsMuted = _muteAudio;
-            nextPlayer.Play();
-
-            if (oldPlayer is not null)
-            {
-                try
-                {
-                    _warmed[oldSlot] = false;
-                    _warming[oldSlot] = false;
-                    _pendingWarmAfterSeek[oldSlot] = true;
-                    oldPlayer.IsMuted = true;
-                    oldPlayer.Pause();
-                    oldPlayer.PlaybackSession.Position = TimeSpan.Zero;
-                }
-                catch
-                {
-                    _pendingWarmAfterSeek[oldSlot] = false;
-                }
-            }
-        }
-        else if (oldPlayer is not null)
-        {
-            try
-            {
-                oldPlayer.PlaybackSession.Position = TimeSpan.Zero;
-                oldPlayer.Play();
-            }
-            catch
-            {
-            }
-        }
-    }
-
     private void OnWallpaperClosed(object sender, WindowEventArgs args)
     {
         if (_closed)
@@ -787,29 +648,47 @@ public sealed partial class WallpaperWindow : Window
             return;
         }
         _closed = true;
-        _loopTimer.Stop();
+        _isPlaying = false;
+        _warming = false;
 
         var hwnd = WindowNative.GetWindowHandle(this);
         DesktopWallpaperHost.Detach(hwnd);
 
-        for (var i = 0; i < 2; i++)
+        if (_player is not null)
         {
-            if (_players[i] is { } p)
+            if (_mediaOpenedHandler is not null)
             {
-                try
-                {
-                    p.Pause();
-                    p.Source = null;
-                    p.Dispose();
-                }
-                catch
-                {
-                }
-                _players[i] = null;
+                try { _player.MediaOpened -= _mediaOpenedHandler; } catch { }
             }
+            if (_videoFrameHandler is not null)
+            {
+                try { _player.VideoFrameAvailable -= _videoFrameHandler; } catch { }
+            }
+            _mediaOpenedHandler = null;
+            _videoFrameHandler = null;
 
-            _sources[i]?.Dispose();
-            _sources[i] = null;
+            try
+            {
+                _player.Pause();
+                _player.Source = null;
+                _player.Dispose();
+            }
+            catch
+            {
+            }
+            _player = null;
+        }
+
+        _session = null;
+        _source?.Dispose();
+        _source = null;
+
+        try
+        {
+            VideoSwapChainPanel.SwapChain = null;
+        }
+        catch
+        {
         }
 
         lock (_renderLock)

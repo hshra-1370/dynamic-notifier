@@ -32,31 +32,45 @@ public static class DesktopVisibilityDetector
     };
 
     private static readonly uint CurrentPid = (uint)Environment.ProcessId;
+    private static readonly int MonitorInfoSize = Marshal.SizeOf<Win32Native.MONITORINFO>();
+
+    [ThreadStatic]
+    private static StringBuilder? t_classNameBuffer;
 
     public static bool IsDesktopVisibleOnWindowMonitor(IntPtr islandHwnd)
     {
+        InspectMonitorVisibility(islandHwnd, out var isDesktopVisible, out _);
+        return isDesktopVisible;
+    }
+
+    /// <summary>
+    /// Inspects Win32 Z-order once to report both whether desktop icons are uncovered
+    /// and whether an opaque normal window covers virtually the entire monitor work area.
+    /// </summary>
+    public static void InspectMonitorVisibility(
+        IntPtr islandHwnd,
+        out bool isDesktopVisible,
+        out bool isWallpaperOccluded)
+    {
         var monitor = Win32Native.MonitorFromWindow(islandHwnd, Win32Native.MONITOR_DEFAULTTONEAREST);
-        var mi = new Win32Native.MONITORINFO { cbSize = Marshal.SizeOf<Win32Native.MONITORINFO>() };
+        var mi = new Win32Native.MONITORINFO { cbSize = MonitorInfoSize };
         if (!Win32Native.GetMonitorInfo(monitor, ref mi))
         {
-            return true;
+            isDesktopVisible = true;
+            isWallpaperOccluded = false;
+            return;
         }
 
         var monRect = mi.rcMonitor;
+        var workRect = mi.rcWork;
         var shellHwnd = Win32Native.GetShellWindow();
         var foundCoveringWindow = false;
-        var sb = new StringBuilder(128);
+        var foundOpaqueFullCover = false;
+        var sb = t_classNameBuffer ??= new StringBuilder(128);
 
         Win32Native.EnumWindows((hwnd, _) =>
         {
-            if (!TryInspectCandidateWindow(hwnd, islandHwnd, sb, out var r, out var className, out var exStyle))
-            {
-                return true;
-            }
-
-            var w = r.Right - r.Left;
-            var h = r.Bottom - r.Top;
-            if (w < 80 || h < 80)
+            if (!TryInspectCandidateWindow(hwnd, islandHwnd, sb, minWidth: 80, minHeight: 80, out var r, out var className, out var exStyle))
             {
                 return true;
             }
@@ -68,6 +82,9 @@ public static class DesktopVisibilityDetector
             {
                 return true;
             }
+
+            var w = r.Right - r.Left;
+            var h = r.Bottom - r.Top;
 
             // If Z-order reaches the actual Desktop host (GetShellWindow/Progman or the WorkerW
             // hosting SHELLDLL_DefView) before any normal app window, the Desktop is on top.
@@ -99,10 +116,23 @@ public static class DesktopVisibilityDetector
             }
 
             foundCoveringWindow = true;
-            return false;
+
+            // Treat non-layered windows covering the full work area as opaque occlusion for background video wallpaper.
+            if ((exStyle & Win32Native.WS_EX_LAYERED) == 0 &&
+                r.Left <= workRect.Left + 8 &&
+                r.Top <= workRect.Top + 8 &&
+                r.Right >= workRect.Right - 8 &&
+                r.Bottom >= workRect.Bottom - 8)
+            {
+                foundOpaqueFullCover = true;
+                return false;
+            }
+
+            return true;
         }, IntPtr.Zero);
 
-        return !foundCoveringWindow;
+        isDesktopVisible = !foundCoveringWindow;
+        isWallpaperOccluded = foundOpaqueFullCover;
     }
 
     /// <summary>
@@ -119,12 +149,12 @@ public static class DesktopVisibilityDetector
         }
 
         var shellHwnd = Win32Native.GetShellWindow();
-        var sb = new StringBuilder(128);
+        var sb = t_classNameBuffer ??= new StringBuilder(128);
         var prev = Win32Native.GetWindow(islandHwnd, Win32Native.GW_HWNDPREV);
 
         for (var i = 0; prev != IntPtr.Zero && i < 256; i++)
         {
-            if (TryInspectCandidateWindow(prev, islandHwnd, sb, out var r, out var className, out var exStyle) &&
+            if (TryInspectCandidateWindow(prev, islandHwnd, sb, minWidth: 1, minHeight: 1, out var r, out var className, out var exStyle) &&
                 Core.Services.IslandVisibilityController.DoRectsIntersect(
                     r.Left, r.Top, r.Right, r.Bottom,
                     left, top, right, bottom) &&
@@ -145,6 +175,8 @@ public static class DesktopVisibilityDetector
         IntPtr hwnd,
         IntPtr islandHwnd,
         StringBuilder classNameBuffer,
+        int minWidth,
+        int minHeight,
         out Win32Native.RECT rect,
         out string className,
         out long exStyle)
@@ -161,8 +193,9 @@ public static class DesktopVisibilityDetector
             return false;
         }
 
-        if (Win32Native.DwmGetWindowAttribute(hwnd, Win32Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0 &&
-            cloaked != 0)
+        if (!Win32Native.GetWindowRect(hwnd, out rect) ||
+            rect.Right - rect.Left < minWidth ||
+            rect.Bottom - rect.Top < minHeight)
         {
             return false;
         }
@@ -173,12 +206,8 @@ public static class DesktopVisibilityDetector
             return false;
         }
 
-        if (!Win32Native.GetWindowRect(hwnd, out rect))
-        {
-            return false;
-        }
-
-        if (rect.Right - rect.Left <= 0 || rect.Bottom - rect.Top <= 0)
+        if (Win32Native.DwmGetWindowAttribute(hwnd, Win32Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0 &&
+            cloaked != 0)
         {
             return false;
         }
@@ -208,7 +237,7 @@ public static class DesktopVisibilityDetector
         }
 
         var monitor = Win32Native.MonitorFromWindow(islandHwnd, Win32Native.MONITOR_DEFAULTTONEAREST);
-        var mi = new Win32Native.MONITORINFO { cbSize = Marshal.SizeOf<Win32Native.MONITORINFO>() };
+        var mi = new Win32Native.MONITORINFO { cbSize = MonitorInfoSize };
         if (!Win32Native.GetMonitorInfo(monitor, ref mi))
         {
             return false;
