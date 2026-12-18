@@ -195,6 +195,11 @@ public sealed partial class IslandWindow : Window
     private Microsoft.Graphics.Canvas.CanvasDevice? _shellClipDevice;
     private Microsoft.Graphics.Canvas.Geometry.CanvasGeometry? _activeShellClipGeom;
     private Microsoft.Graphics.Canvas.Geometry.CanvasGeometry? _retiredShellClipGeom;
+    private float _lastClipWidth = -1f;
+    private float _lastClipHeight = -1f;
+    private float _lastClipRadius = -1f;
+    private float _lastClipEarDip = -1f;
+    private bool _lastClipIsNotch;
     private readonly NotchShapeGeometry.XamlNotchPathHolder _notchFillPath = new(isClosed: true);
     private readonly NotchShapeGeometry.XamlNotchPathHolder _notchStrokePath = new(isClosed: false);
     private bool _lastRgnIsFull = true;
@@ -203,6 +208,25 @@ public sealed partial class IslandWindow : Window
     private DateTimeOffset _lastTopmostPromoteAt = DateTimeOffset.MinValue;
 
     private int _batteryPollCounter;
+    private int _privacyPollInFlight;
+
+    private readonly Dictionary<Guid, ClipboardCardSlot> _clipboardCardCache = new();
+    private readonly Dictionary<string, BitmapImage> _clipboardThumbnailCache = new(StringComparer.Ordinal);
+    private readonly Queue<string> _clipboardThumbnailLru = new();
+    private readonly HashSet<Guid> _desiredClipboardIds = new();
+    private long _renderedClipboardVersion = -1;
+    private ClipboardFilterTab _renderedClipboardFilter = (ClipboardFilterTab)(-1);
+    private bool _isClipboardUiDirty = true;
+    private double _cachedClipboardHeaderWidthDip = double.NaN;
+
+    private string? _lastMediaTooltip;
+    private string? _lastClipboardTooltip;
+    private string? _lastCallsTooltip;
+    private string? _lastNotifTooltip;
+    private string? _lastToolsTooltip;
+    private string? _lastMicBadgeTooltip;
+    private string? _lastCamBadgeTooltip;
+    private string? _lastScreenBadgeTooltip;
 
     private static readonly DependencyProperty BaselineFontSizeProperty =
         DependencyProperty.RegisterAttached(
@@ -555,18 +579,32 @@ public sealed partial class IslandWindow : Window
         };
 
         _tickTimer = _dispatcher.CreateTimer();
-        _tickTimer.Interval = TimeSpan.FromMilliseconds(250);
+        _tickTimer.Interval = TimeSpan.FromMilliseconds(1000);
         _tickTimer.Tick += (_, _) => OnPeriodicTick();
         _tickTimer.Start();
 
         if (_enableSystemIntegration)
         {
             _privacyPollTimer = _dispatcher.CreateTimer();
-            _privacyPollTimer.Interval = TimeSpan.FromMilliseconds(400);
+            _privacyPollTimer.Interval = TimeSpan.FromMilliseconds(500);
             _privacyPollTimer.Tick += (_, _) =>
             {
-                _privacyService.Refresh();
-                _batteryPollCounter = (_batteryPollCounter + 1) % 25;
+                if (Interlocked.CompareExchange(ref _privacyPollInFlight, 1, 0) == 0)
+                {
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            _privacyService.Refresh();
+                        }
+                        finally
+                        {
+                            Volatile.Write(ref _privacyPollInFlight, 0);
+                        }
+                    });
+                }
+
+                _batteryPollCounter = (_batteryPollCounter + 1) % 20;
                 if (_batteryPollCounter == 0)
                 {
                     _batteryService.Refresh(emitFlyoutOnTransition: true);
@@ -575,7 +613,7 @@ public sealed partial class IslandWindow : Window
             _privacyPollTimer.Start();
 
             _visibilityPollTimer = _dispatcher.CreateTimer();
-            _visibilityPollTimer.Interval = TimeSpan.FromMilliseconds(120);
+            _visibilityPollTimer.Interval = TimeSpan.FromMilliseconds(180);
             _visibilityPollTimer.Tick += (_, _) => EvaluateAutoVisibility();
             _visibilityPollTimer.Start();
 
@@ -817,8 +855,13 @@ public sealed partial class IslandWindow : Window
 
         _currentFontFamily = SystemFontProvider.CreateFontFamily(settings.FontFamily);
         _currentFontScale = Math.Clamp(settings.FontSize, 10.0, 24.0) / IslandSettings.DefaultFontSize;
+        _cachedClipboardHeaderWidthDip = double.NaN;
 
         ApplyTypographyRecursive(IslandShell, new HashSet<DependencyObject>());
+        foreach (var slot in _clipboardCardCache.Values)
+        {
+            ApplyTypographyToClipboardCard(slot);
+        }
 
         // Keep dynamically highlighted lyric line consistent with active/inactive baseline.
         for (var i = 0; i < _lyricEntries.Count; i++)
@@ -896,6 +939,11 @@ public sealed partial class IslandWindow : Window
             var baseSize = GetOrCaptureBaselineFontSize(ctrl, ctrl.FontSize);
             ctrl.FontFamily = _currentFontFamily;
             ctrl.FontSize = ScaleTypographySize(baseSize);
+        }
+
+        if (ReferenceEquals(root, ClipboardItemsPanel))
+        {
+            return;
         }
 
         if (root is Panel panel)
@@ -1106,7 +1154,7 @@ public sealed partial class IslandWindow : Window
                 {
                     var expectedKey = track.CacheKey;
                     var expectedBytes = track.ThumbnailBytes;
-                    var bitmap = await DecodeBitmapImageAsync(expectedBytes);
+                    var bitmap = await DecodeBitmapImageAsync(expectedBytes, decodePixelWidth: 160);
                     if (bitmap is not null && ReferenceEquals(_currentTrack.ThumbnailBytes, expectedBytes))
                     {
                         CollapsedArtImage.Source = bitmap;
@@ -1169,33 +1217,40 @@ public sealed partial class IslandWindow : Window
 
     private void UpdateHeaderBadgeText()
     {
-        ToolTipService.SetToolTip(
-            TabMediaButton,
-            IsMediaActive ? $"Now Playing · {_currentTrack.SourceAppName}" : "Now Playing & Lyrics");
-        ToolTipService.SetToolTip(
-            TabClipboardButton,
-            $"Clipboard History · {_clipboardStore.Count}");
-        ToolTipService.SetToolTip(
-            TabCallsButton,
-            _privacyStatus.AnyActive
-                ? PrivacyStatusFormatter.FormatDetailedTooltip(_privacyStatus)
-                : "Calls, Mic Mute & Camera Mirror");
+        var mediaTip = IsMediaActive ? $"Now Playing · {_currentTrack.SourceAppName}" : "Now Playing & Lyrics";
+        SetToolTipIfChanged(TabMediaButton, ref _lastMediaTooltip, mediaTip);
+
+        var clipTip = $"Clipboard History · {_clipboardStore.Count}";
+        SetToolTipIfChanged(TabClipboardButton, ref _lastClipboardTooltip, clipTip);
+
+        var callsTip = _privacyStatus.AnyActive
+            ? PrivacyStatusFormatter.FormatDetailedTooltip(_privacyStatus)
+            : "Calls, Mic Mute & Camera Mirror";
+        SetToolTipIfChanged(TabCallsButton, ref _lastCallsTooltip, callsTip);
 
         var notifCount = GetNotificationItems().Count;
-        ToolTipService.SetToolTip(
-            TabNotificationsButton,
-            notifCount > 0 ? $"Notifications · {notifCount}" : "System Notifications");
+        var notifTip = notifCount > 0 ? $"Notifications · {notifCount}" : "System Notifications";
+        SetToolTipIfChanged(TabNotificationsButton, ref _lastNotifTooltip, notifTip);
 
+        string toolsTip;
         if (_screenRecorder.IsRecording)
         {
-            ToolTipService.SetToolTip(TabToolsButton, $"Recording · {FormatTime(_recordingElapsed)}");
+            toolsTip = $"Recording · {FormatTime(_recordingElapsed)}";
         }
         else
         {
             var runningCount = GetToolsStatusItems().Count(static i => i.State == AgentRunState.Running);
-            ToolTipService.SetToolTip(
-                TabToolsButton,
-                runningCount > 0 ? $"Capture & AI Agents ({runningCount} active)" : "Capture, Record, Color Picker & AI Agents");
+            toolsTip = runningCount > 0 ? $"Capture & AI Agents ({runningCount} active)" : "Capture, Record, Color Picker & AI Agents";
+        }
+        SetToolTipIfChanged(TabToolsButton, ref _lastToolsTooltip, toolsTip);
+    }
+
+    private static void SetToolTipIfChanged(DependencyObject target, ref string? cachedValue, string nextValue)
+    {
+        if (!string.Equals(cachedValue, nextValue, StringComparison.Ordinal))
+        {
+            cachedValue = nextValue;
+            ToolTipService.SetToolTip(target, nextValue);
         }
     }
 
@@ -1297,7 +1352,7 @@ public sealed partial class IslandWindow : Window
         AccentAmbientArtLayer.Background = null;
     }
 
-    private static async Task<BitmapImage?> DecodeBitmapImageAsync(byte[] bytes)
+    private static async Task<BitmapImage?> DecodeBitmapImageAsync(byte[] bytes, int decodePixelWidth = 0)
     {
         try
         {
@@ -1305,6 +1360,11 @@ public sealed partial class IslandWindow : Window
             await stream.WriteAsync(bytes.AsBuffer());
             stream.Seek(0);
             var image = new BitmapImage();
+            if (decodePixelWidth > 0)
+            {
+                image.DecodePixelType = DecodePixelType.Logical;
+                image.DecodePixelWidth = decodePixelWidth;
+            }
             await image.SetSourceAsync(stream);
             return image;
         }
@@ -1461,13 +1521,64 @@ public sealed partial class IslandWindow : Window
 
     // ===================== CLIPBOARD HISTORY =====================
 
+    private static readonly FontFamily IconsFontFamily = new("Segoe Fluent Icons");
+    private static readonly SolidColorBrush ClipCardBackgroundBrush = new(Color.FromArgb(235, 22, 24, 30));
+    private static readonly SolidColorBrush ClipTransparentBrush = new(Color.FromArgb(0, 0, 0, 0));
+    private static readonly SolidColorBrush ClipCardBorderBrush = new(Color.FromArgb(34, 255, 255, 255));
+    private static readonly SolidColorBrush ClipTimeTextBrush = new(Color.FromArgb(215, 255, 255, 255));
+    private static readonly SolidColorBrush ClipWhite245Brush = new(Color.FromArgb(245, 255, 255, 255));
+    private static readonly SolidColorBrush ClipWhite240Brush = new(Color.FromArgb(240, 255, 255, 255));
+    private static readonly SolidColorBrush ClipWhite200Brush = new(Color.FromArgb(200, 255, 255, 255));
+    private static readonly SolidColorBrush ClipWhite165Brush = new(Color.FromArgb(165, 255, 255, 255));
+    private static readonly SolidColorBrush ClipPinActiveBgBrush = new(Color.FromArgb(95, 250, 204, 21));
+    private static readonly SolidColorBrush ClipPinInactiveBgBrush = new(Color.FromArgb(72, 0, 0, 0));
+    private static readonly SolidColorBrush ClipPinActiveFgBrush = new(Color.FromArgb(255, 253, 224, 71));
+    private static readonly SolidColorBrush ClipHeaderImageBgBrush = new(Color.FromArgb(255, 22, 62, 42));
+    private static readonly SolidColorBrush ClipHeaderImageAccentBrush = new(Color.FromArgb(255, 52, 211, 153));
+    private static readonly SolidColorBrush ClipHeaderFilesBgBrush = new(Color.FromArgb(255, 68, 48, 20));
+    private static readonly SolidColorBrush ClipHeaderFilesAccentBrush = new(Color.FromArgb(255, 245, 158, 11));
+    private static readonly SolidColorBrush ClipHeaderLinkBgBrush = new(Color.FromArgb(255, 24, 48, 86));
+    private static readonly SolidColorBrush ClipHeaderLinkAccentBrush = new(Color.FromArgb(255, 96, 165, 250));
+    private static readonly SolidColorBrush ClipHeaderSnippetBgBrush = new(Color.FromArgb(255, 58, 38, 92));
+    private static readonly SolidColorBrush ClipHeaderSnippetAccentBrush = new(Color.FromArgb(255, 192, 132, 252));
+    private static readonly SolidColorBrush ClipHeaderTextBgBrush = new(Color.FromArgb(255, 38, 42, 54));
+    private static readonly SolidColorBrush ClipHeaderTextAccentBrush = new(Color.FromArgb(255, 203, 213, 225));
+    private static readonly SolidColorBrush ClipMiniTileBorderBrush = new(Color.FromArgb(75, 0, 0, 0));
+    private static readonly SolidColorBrush ClipMiniOrangeBrush = new(Color.FromArgb(255, 180, 118, 22));
+    private static readonly SolidColorBrush ClipMiniPinkBrush = new(Color.FromArgb(255, 219, 39, 91));
+    private static readonly SolidColorBrush ClipMiniTealBrush = new(Color.FromArgb(255, 15, 118, 110));
+    private static readonly SolidColorBrush ClipMiniCrimsonBrush = new(Color.FromArgb(255, 225, 29, 72));
+    private static readonly SolidColorBrush ClipMiniBlueBrush = new(Color.FromArgb(255, 37, 99, 235));
+    private static readonly LinearGradientBrush ClipImageScrimBrush = new()
+    {
+        StartPoint = new Windows.Foundation.Point(0, 0),
+        EndPoint = new Windows.Foundation.Point(0, 1),
+        GradientStops =
+        {
+            new GradientStop { Color = Color.FromArgb(0, 0, 0, 0), Offset = 0 },
+            new GradientStop { Color = Color.FromArgb(195, 10, 12, 16), Offset = 1 }
+        }
+    };
+    private static readonly SolidColorBrush ClipPillActiveBgBrush = new(Color.FromArgb(86, 238, 242, 252));
+    private static readonly SolidColorBrush ClipPillInactiveBgBrush = new(Color.FromArgb(24, 255, 255, 255));
+    private static readonly SolidColorBrush ClipPillActiveBorderBrush = new(Color.FromArgb(128, 255, 255, 255));
+    private static readonly SolidColorBrush ClipPillInactiveBorderBrush = ClipPillInactiveBgBrush;
+    private static readonly SolidColorBrush ClipPillActiveFgBrush = new(Color.FromArgb(255, 255, 255, 255));
+    private static readonly SolidColorBrush ClipPillInactiveFgBrush = new(Color.FromArgb(205, 255, 255, 255));
+
+    private static readonly SolidColorBrush PrivacyMicActiveBrush = new(Color.FromArgb(255, 52, 211, 153));
+    private static readonly SolidColorBrush PrivacyCamActiveBrush = new(Color.FromArgb(255, 251, 146, 60));
+    private static readonly SolidColorBrush PrivacyScreenActiveBrush = new(Color.FromArgb(255, 244, 63, 94));
+    private static readonly SolidColorBrush PrivacyIdleDotBrush = new(Color.FromArgb(100, 255, 255, 255));
+
     private void OnClipboardStoreChanged(object? sender, EventArgs e)
     {
         _dispatcher.TryEnqueue(() =>
         {
-            if (_activeTab == IslandTab.Clipboard)
+            _isClipboardUiDirty = true;
+            UpdateHeaderBadgeText();
+            if (_isExpanded && _activeTab == IslandTab.Clipboard)
             {
-                UpdateHeaderBadgeText();
                 RefreshClipboardListUi();
             }
         });
@@ -1475,67 +1586,176 @@ public sealed partial class IslandWindow : Window
 
     private void RefreshClipboardListUi()
     {
+        var storeVersion = _clipboardStore.Version;
+        if (!_isClipboardUiDirty &&
+            _renderedClipboardVersion == storeVersion &&
+            _renderedClipboardFilter == _clipboardFilter)
+        {
+            RefreshVisibleClipboardTimestampsOnly();
+            return;
+        }
+
+        _isClipboardUiDirty = false;
+        _renderedClipboardVersion = storeVersion;
+        _renderedClipboardFilter = _clipboardFilter;
+
         var entries = _clipboardStore.Query(_clipboardFilter, 60);
-        ClipboardItemsPanel.Children.Clear();
         ClipboardEmptyPanel.Visibility = entries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
+        _desiredClipboardIds.Clear();
         foreach (var entry in entries)
         {
-            ClipboardItemsPanel.Children.Add(CreateClipboardCard(entry));
+            _desiredClipboardIds.Add(entry.Id);
+        }
+
+        if (_clipboardCardCache.Count > 0)
+        {
+            List<Guid>? staleIds = null;
+            foreach (var id in _clipboardCardCache.Keys)
+            {
+                if (!_desiredClipboardIds.Contains(id))
+                {
+                    staleIds ??= new List<Guid>();
+                    staleIds.Add(id);
+                }
+            }
+
+            if (staleIds is not null)
+            {
+                foreach (var id in staleIds)
+                {
+                    if (_clipboardCardCache.Remove(id, out var removedSlot))
+                    {
+                        ClipboardItemsPanel.Children.Remove(removedSlot.CardButton);
+                        DisposeClipboardCardSlot(removedSlot);
+                    }
+                }
+            }
+        }
+
+        for (var i = 0; i < entries.Count; i++)
+        {
+            var entry = entries[i];
+            if (!_clipboardCardCache.TryGetValue(entry.Id, out var slot))
+            {
+                slot = CreateClipboardCardSlot(entry);
+                _clipboardCardCache[entry.Id] = slot;
+            }
+            else
+            {
+                UpdateClipboardCardSlot(slot, entry);
+            }
+
+            if (i >= ClipboardItemsPanel.Children.Count)
+            {
+                ClipboardItemsPanel.Children.Add(slot.CardButton);
+            }
+            else if (!ReferenceEquals(ClipboardItemsPanel.Children[i], slot.CardButton))
+            {
+                ClipboardItemsPanel.Children.Remove(slot.CardButton);
+                if (i < ClipboardItemsPanel.Children.Count)
+                {
+                    ClipboardItemsPanel.Children.Insert(i, slot.CardButton);
+                }
+                else
+                {
+                    ClipboardItemsPanel.Children.Add(slot.CardButton);
+                }
+            }
+        }
+
+        while (ClipboardItemsPanel.Children.Count > entries.Count)
+        {
+            ClipboardItemsPanel.Children.RemoveAt(ClipboardItemsPanel.Children.Count - 1);
         }
 
         _dispatcher.TryEnqueue(UpdateClipboardScrollButtons);
     }
 
-    private UIElement CreateClipboardCard(ClipboardEntry entry)
+    private void RefreshVisibleClipboardTimestampsOnly()
+    {
+        foreach (var slot in _clipboardCardCache.Values)
+        {
+            var rel = FormatRelativeTime(slot.Entry.CreatedAt);
+            if (!string.Equals(slot.LastTimeText, rel, StringComparison.Ordinal))
+            {
+                slot.LastTimeText = rel;
+                slot.TimeText.Text = rel;
+            }
+        }
+    }
+
+    private static void DisposeClipboardCardSlot(ClipboardCardSlot slot)
+    {
+        slot.IsDisposed = true;
+        if (slot.PreviewImage is not null)
+        {
+            slot.PreviewImage.Source = null;
+        }
+        try
+        {
+            Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(slot.CardGrid).Clip = null;
+        }
+        catch
+        {
+        }
+    }
+
+    private static (SolidColorBrush HeaderBrush, SolidColorBrush AccentBrush, string Glyph, string Title) ResolveClipboardCardTheme(ClipboardEntry entry)
+    {
+        var fileCount = entry.FilePaths?.Count ?? 0;
+        var isMultiFiles = entry.Kind == ClipboardItemKind.Files && fileCount > 1;
+        return entry.Kind switch
+        {
+            ClipboardItemKind.Image => (
+                ClipHeaderImageBgBrush,
+                ClipHeaderImageAccentBrush,
+                "\uEB9F",
+                "Image"),
+            ClipboardItemKind.Files => (
+                ClipHeaderFilesBgBrush,
+                ClipHeaderFilesAccentBrush,
+                isMultiFiles ? "\uE8F4" : "\uE8A5",
+                isMultiFiles ? "Files" : "File"),
+            ClipboardItemKind.Link => (
+                ClipHeaderLinkBgBrush,
+                ClipHeaderLinkAccentBrush,
+                "\uE71B",
+                "Link"),
+            _ when entry.IsPinned => (
+                ClipHeaderSnippetBgBrush,
+                ClipHeaderSnippetAccentBrush,
+                "\uE718",
+                "Snippet"),
+            _ => (
+                ClipHeaderTextBgBrush,
+                ClipHeaderTextAccentBrush,
+                "\uE8C1",
+                "Text")
+        };
+    }
+
+    private ClipboardCardSlot CreateClipboardCardSlot(ClipboardEntry entry)
     {
         var fileCount = entry.FilePaths?.Count ?? 0;
         var isMultiFiles = entry.Kind == ClipboardItemKind.Files && fileCount > 1;
         var isSingleFile = entry.Kind == ClipboardItemKind.Files && fileCount <= 1;
 
-        var (headerColor, accentColor, headerGlyph, headerTitle) = entry.Kind switch
-        {
-            ClipboardItemKind.Image => (
-                Color.FromArgb(255, 22, 62, 42),
-                Color.FromArgb(255, 52, 211, 153),
-                "\uEB9F",
-                "Image"),
-            ClipboardItemKind.Files => (
-                Color.FromArgb(255, 68, 48, 20),
-                Color.FromArgb(255, 245, 158, 11),
-                isMultiFiles ? "\uE8F4" : "\uE8A5",
-                isMultiFiles ? "Files" : "File"),
-            ClipboardItemKind.Link => (
-                Color.FromArgb(255, 24, 48, 86),
-                Color.FromArgb(255, 96, 165, 250),
-                "\uE71B",
-                "Link"),
-            _ when entry.IsPinned => (
-                Color.FromArgb(255, 58, 38, 92),
-                Color.FromArgb(255, 192, 132, 252),
-                "\uE718",
-                "Snippet"),
-            _ => (
-                Color.FromArgb(255, 38, 42, 54),
-                Color.FromArgb(255, 203, 213, 225),
-                "\uE8C1",
-                "Text")
-        };
+        var (headerBrush, accentBrush, headerGlyph, headerTitle) = ResolveClipboardCardTheme(entry);
 
         var cardGrid = new Grid
         {
             Width = 126,
             Height = 148,
-            Background = new SolidColorBrush(Color.FromArgb(235, 22, 24, 30))
+            Background = ClipCardBackgroundBrush
         };
         cardGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(28) });
         cardGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         ApplyRoundedClip(cardGrid, 126f, 148f, 15f);
 
-        // Top color-coded type header strip
         var headerBar = new Grid
         {
-            Background = new SolidColorBrush(headerColor),
+            Background = headerBrush,
             Padding = new Thickness(9, 0, 9, 0)
         };
         headerBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -1544,27 +1764,30 @@ public sealed partial class IslandWindow : Window
 
         var typeIcon = new FontIcon
         {
-            FontFamily = new FontFamily("Segoe Fluent Icons"),
+            FontFamily = IconsFontFamily,
             Glyph = headerGlyph,
             FontSize = 11,
-            Foreground = new SolidColorBrush(accentColor),
+            Foreground = accentBrush,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 5, 0)
         };
         var typeText = new TextBlock
         {
             Text = headerTitle,
-            FontSize = 11,
+            FontFamily = _currentFontFamily,
+            FontSize = ScaleTypographySize(11),
             FontWeight = FontWeights.SemiBold,
-            Foreground = new SolidColorBrush(accentColor),
+            Foreground = accentBrush,
             VerticalAlignment = VerticalAlignment.Center
         };
+        var initialTimeText = FormatRelativeTime(entry.CreatedAt);
         var timeText = new TextBlock
         {
-            Text = FormatRelativeTime(entry.CreatedAt),
-            FontSize = 10.5,
+            Text = initialTimeText,
+            FontFamily = _currentFontFamily,
+            FontSize = ScaleTypographySize(10.5),
             FontWeight = FontWeights.Medium,
-            Foreground = new SolidColorBrush(Color.FromArgb(215, 255, 255, 255)),
+            Foreground = ClipTimeTextBrush,
             VerticalAlignment = VerticalAlignment.Center
         };
         Grid.SetColumn(typeIcon, 0);
@@ -1576,28 +1799,23 @@ public sealed partial class IslandWindow : Window
         Grid.SetRow(headerBar, 0);
         cardGrid.Children.Add(headerBar);
 
-        // Bottom Pin & Delete micro-buttons
+        var pinIcon = new FontIcon
+        {
+            FontFamily = IconsFontFamily,
+            Glyph = "\uE718",
+            FontSize = 9.5,
+            Foreground = entry.IsPinned ? ClipPinActiveFgBrush : ClipWhite200Brush
+        };
         var pinBtn = new Button
         {
             Width = 20,
             Height = 20,
             Padding = new Thickness(0),
             CornerRadius = new CornerRadius(6),
-            Background = entry.IsPinned
-                ? new SolidColorBrush(Color.FromArgb(95, 250, 204, 21))
-                : new SolidColorBrush(Color.FromArgb(72, 0, 0, 0)),
+            Background = entry.IsPinned ? ClipPinActiveBgBrush : ClipPinInactiveBgBrush,
             BorderThickness = new Thickness(0),
-            Content = new FontIcon
-            {
-                FontFamily = new FontFamily("Segoe Fluent Icons"),
-                Glyph = "\uE718",
-                FontSize = 9.5,
-                Foreground = entry.IsPinned
-                    ? new SolidColorBrush(Color.FromArgb(255, 253, 224, 71))
-                    : new SolidColorBrush(Color.FromArgb(200, 255, 255, 255))
-            }
+            Content = pinIcon
         };
-        pinBtn.Click += (_, _) => _clipboardStore.TogglePin(entry.Id);
 
         var delBtn = new Button
         {
@@ -1605,17 +1823,16 @@ public sealed partial class IslandWindow : Window
             Height = 20,
             Padding = new Thickness(0),
             CornerRadius = new CornerRadius(6),
-            Background = new SolidColorBrush(Color.FromArgb(72, 0, 0, 0)),
+            Background = ClipPinInactiveBgBrush,
             BorderThickness = new Thickness(0),
             Content = new FontIcon
             {
-                FontFamily = new FontFamily("Segoe Fluent Icons"),
+                FontFamily = IconsFontFamily,
                 Glyph = "\uE74D",
                 FontSize = 9.5,
-                Foreground = new SolidColorBrush(Color.FromArgb(200, 255, 255, 255))
+                Foreground = ClipWhite200Brush
             }
         };
-        delBtn.Click += (_, _) => _clipboardStore.Delete(entry.Id);
 
         var microActions = new StackPanel
         {
@@ -1626,31 +1843,29 @@ public sealed partial class IslandWindow : Window
         microActions.Children.Add(pinBtn);
         microActions.Children.Add(delBtn);
 
-        // Card Body (Row 1)
         var bodyGrid = new Grid();
         Grid.SetRow(bodyGrid, 1);
 
+        var typographyTargets = new List<(TextBlock TextBlock, double BaseFontSize)>(4)
+        {
+            (typeText, 11.0),
+            (timeText, 10.5)
+        };
+        Image? previewImage = null;
+        TextBlock? footerLabelBlock = null;
+        string? lastFooterLabel = null;
+
         if (entry.Kind == ClipboardItemKind.Image && entry.ImagePngBytes is { Length: > 0 })
         {
-            var img = new Image { Stretch = Stretch.UniformToFill };
-            _ = LoadImageIntoControlAsync(img, entry.ImagePngBytes);
-            bodyGrid.Children.Add(img);
+            previewImage = new Image { Stretch = Stretch.UniformToFill };
+            bodyGrid.Children.Add(previewImage);
 
             var scrim = new Border
             {
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Height = 32,
                 Padding = new Thickness(9, 0, 6, 6),
-                Background = new LinearGradientBrush
-                {
-                    StartPoint = new Windows.Foundation.Point(0, 0),
-                    EndPoint = new Windows.Foundation.Point(0, 1),
-                    GradientStops =
-                    {
-                        new GradientStop { Color = Color.FromArgb(0, 0, 0, 0), Offset = 0 },
-                        new GradientStop { Color = Color.FromArgb(195, 10, 12, 16), Offset = 1 }
-                    }
-                }
+                Background = ClipImageScrimBrush
             };
 
             var footerRow = new Grid();
@@ -1662,11 +1877,13 @@ public sealed partial class IslandWindow : Window
                 Text = entry.ImageWidth > 0 && entry.ImageHeight > 0
                     ? $"{entry.ImageWidth} × {entry.ImageHeight}"
                     : (entry.SourceApp ?? "Image"),
-                FontSize = 11,
+                FontFamily = _currentFontFamily,
+                FontSize = ScaleTypographySize(11),
                 FontWeight = FontWeights.Medium,
-                Foreground = new SolidColorBrush(Color.FromArgb(240, 255, 255, 255)),
+                Foreground = ClipWhite240Brush,
                 VerticalAlignment = VerticalAlignment.Bottom
             };
+            typographyTargets.Add((resText, 11.0));
             Grid.SetColumn(resText, 0);
             Grid.SetColumn(microActions, 1);
             footerRow.Children.Add(resText);
@@ -1684,11 +1901,10 @@ public sealed partial class IslandWindow : Window
 
             if (isMultiFiles)
             {
-                // Stacked 3-badge cluster like NotchPixel Files card
                 var cluster = new Grid { HorizontalAlignment = HorizontalAlignment.Left, Height = 36, Margin = new Thickness(0, 0, 0, 2) };
-                cluster.Children.Add(CreateMiniFileTile(32, Color.FromArgb(255, 180, 118, 22), "\uE8A5"));
-                cluster.Children.Add(CreateMiniFileTile(16, Color.FromArgb(255, 219, 39, 91), "\uE8A5"));
-                cluster.Children.Add(CreateMiniFileTile(0, Color.FromArgb(255, 15, 118, 110), "\uEB9F"));
+                cluster.Children.Add(CreateMiniFileTile(32, ClipMiniOrangeBrush, "\uE8A5"));
+                cluster.Children.Add(CreateMiniFileTile(16, ClipMiniPinkBrush, "\uE8A5"));
+                cluster.Children.Add(CreateMiniFileTile(0, ClipMiniTealBrush, "\uEB9F"));
                 contentStack.Children.Add(cluster);
 
                 var firstPath = entry.FilePaths![0];
@@ -1696,87 +1912,104 @@ public sealed partial class IslandWindow : Window
                 if (string.IsNullOrWhiteSpace(firstFileName)) firstFileName = firstPath;
 
                 var titleStack = new StackPanel { Spacing = 1 };
-                titleStack.Children.Add(new TextBlock
+                var countText = new TextBlock
                 {
                     Text = $"{fileCount} files",
-                    FontSize = 12.5,
+                    FontFamily = _currentFontFamily,
+                    FontSize = ScaleTypographySize(12.5),
                     FontWeight = FontWeights.SemiBold,
-                    Foreground = new SolidColorBrush(Color.FromArgb(245, 255, 255, 255))
-                });
-                titleStack.Children.Add(new TextBlock
+                    Foreground = ClipWhite245Brush
+                };
+                var nameText = new TextBlock
                 {
                     Text = firstFileName,
-                    FontSize = 11,
-                    Foreground = new SolidColorBrush(Color.FromArgb(215, 255, 255, 255)),
+                    FontFamily = _currentFontFamily,
+                    FontSize = ScaleTypographySize(11),
+                    Foreground = ClipTimeTextBrush,
                     TextTrimming = TextTrimming.CharacterEllipsis
-                });
+                };
+                typographyTargets.Add((countText, 12.5));
+                typographyTargets.Add((nameText, 11.0));
+                titleStack.Children.Add(countText);
+                titleStack.Children.Add(nameText);
                 contentStack.Children.Add(titleStack);
             }
             else if (isSingleFile)
             {
-                contentStack.Children.Add(CreateMiniFileTile(0, Color.FromArgb(255, 225, 29, 72), "\uE8A5", size: 36));
+                contentStack.Children.Add(CreateMiniFileTile(0, ClipMiniCrimsonBrush, "\uE8A5", size: 36));
                 var singlePath = entry.FilePaths?.FirstOrDefault() ?? entry.PreviewText;
                 var fileName = Path.GetFileName(singlePath);
                 if (string.IsNullOrWhiteSpace(fileName)) fileName = entry.PreviewText;
 
-                contentStack.Children.Add(new TextBlock
+                var singleNameText = new TextBlock
                 {
                     Text = fileName,
-                    FontSize = 12,
+                    FontFamily = _currentFontFamily,
+                    FontSize = ScaleTypographySize(12),
                     FontWeight = FontWeights.Medium,
-                    Foreground = new SolidColorBrush(Color.FromArgb(245, 255, 255, 255)),
+                    Foreground = ClipWhite245Brush,
                     MaxLines = 2,
                     TextWrapping = TextWrapping.Wrap,
                     TextTrimming = TextTrimming.CharacterEllipsis
-                });
+                };
+                typographyTargets.Add((singleNameText, 12.0));
+                contentStack.Children.Add(singleNameText);
             }
             else if (entry.Kind == ClipboardItemKind.Link)
             {
-                contentStack.Children.Add(CreateMiniFileTile(0, Color.FromArgb(255, 37, 99, 235), "\uE71B", size: 32));
-                contentStack.Children.Add(new TextBlock
+                contentStack.Children.Add(CreateMiniFileTile(0, ClipMiniBlueBrush, "\uE71B", size: 32));
+                var linkText = new TextBlock
                 {
                     Text = entry.PreviewText,
-                    FontSize = 11.5,
+                    FontFamily = _currentFontFamily,
+                    FontSize = ScaleTypographySize(11.5),
                     FontWeight = FontWeights.Medium,
-                    Foreground = new SolidColorBrush(Color.FromArgb(245, 255, 255, 255)),
+                    Foreground = ClipWhite245Brush,
                     MaxLines = 3,
                     TextWrapping = TextWrapping.Wrap,
                     TextTrimming = TextTrimming.CharacterEllipsis
-                });
+                };
+                typographyTargets.Add((linkText, 11.5));
+                contentStack.Children.Add(linkText);
             }
             else
             {
-                contentStack.Children.Add(new TextBlock
+                var bodyText = new TextBlock
                 {
                     Text = entry.PreviewText,
-                    FontSize = 11.5,
+                    FontFamily = _currentFontFamily,
+                    FontSize = ScaleTypographySize(11.5),
                     FontWeight = FontWeights.Medium,
-                    Foreground = new SolidColorBrush(Color.FromArgb(245, 255, 255, 255)),
+                    Foreground = ClipWhite245Brush,
                     MaxLines = 4,
                     TextWrapping = TextWrapping.Wrap,
                     TextTrimming = TextTrimming.CharacterEllipsis
-                });
+                };
+                typographyTargets.Add((bodyText, 11.5));
+                contentStack.Children.Add(bodyText);
             }
 
             Grid.SetRow(contentStack, 0);
             bodyGrid.Children.Add(contentStack);
 
-            var footerLabelText = ResolveClipboardFooterLabel(entry);
+            lastFooterLabel = ResolveClipboardFooterLabel(entry);
             var footerRow = new Grid { Margin = new Thickness(0, 4, 0, 0) };
             footerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             footerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var footerBlock = new TextBlock
+            footerLabelBlock = new TextBlock
             {
-                Text = footerLabelText,
-                FontSize = 10.5,
-                Foreground = new SolidColorBrush(Color.FromArgb(165, 255, 255, 255)),
+                Text = lastFooterLabel,
+                FontFamily = _currentFontFamily,
+                FontSize = ScaleTypographySize(10.5),
+                Foreground = ClipWhite165Brush,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            Grid.SetColumn(footerBlock, 0);
+            typographyTargets.Add((footerLabelBlock, 10.5));
+            Grid.SetColumn(footerLabelBlock, 0);
             Grid.SetColumn(microActions, 1);
-            footerRow.Children.Add(footerBlock);
+            footerRow.Children.Add(footerLabelBlock);
             footerRow.Children.Add(microActions);
             Grid.SetRow(footerRow, 1);
             bodyGrid.Children.Add(footerRow);
@@ -1791,40 +2024,156 @@ public sealed partial class IslandWindow : Window
             Height = 148,
             Padding = new Thickness(0),
             CornerRadius = new CornerRadius(15),
-            Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(34, 255, 255, 255)),
+            Background = ClipTransparentBrush,
+            BorderBrush = ClipCardBorderBrush,
             BorderThickness = new Thickness(1)
         };
+
+        var slot = new ClipboardCardSlot(
+            entry,
+            cardBtn,
+            cardGrid,
+            headerBar,
+            typeIcon,
+            typeText,
+            timeText,
+            pinBtn,
+            pinIcon,
+            previewImage,
+            footerLabelBlock,
+            typographyTargets,
+            initialTimeText,
+            lastFooterLabel);
+
+        pinBtn.Click += (_, _) => _clipboardStore.TogglePin(slot.Entry.Id);
+        delBtn.Click += (_, _) => _clipboardStore.Delete(slot.Entry.Id);
         cardBtn.Click += async (_, _) =>
         {
-            if (await _clipboardMonitor.CopyEntryToClipboardAsync(entry))
+            try
             {
-                ShowToast("Copied from history");
+                if (await _clipboardMonitor.CopyEntryToClipboardAsync(slot.Entry))
+                {
+                    ShowToast("Copied from history");
+                }
+            }
+            catch
+            {
             }
         };
 
-        ApplyTypographyRecursive(cardBtn, new HashSet<DependencyObject>());
-        return cardBtn;
+        if (previewImage is not null && entry.ImagePngBytes is { Length: > 0 })
+        {
+            _ = LoadClipboardThumbnailAsync(slot, entry.ContentHash, entry.ImagePngBytes);
+        }
+
+        return slot;
     }
 
-    private static Border CreateMiniFileTile(double leftMargin, Color fill, string glyph, double size = 34) =>
+    private void UpdateClipboardCardSlot(ClipboardCardSlot slot, ClipboardEntry entry)
+    {
+        var wasPinned = slot.Entry.IsPinned;
+        slot.Entry = entry;
+
+        if (wasPinned != entry.IsPinned)
+        {
+            var (headerBrush, accentBrush, headerGlyph, headerTitle) = ResolveClipboardCardTheme(entry);
+            slot.HeaderBar.Background = headerBrush;
+            slot.TypeIcon.Glyph = headerGlyph;
+            slot.TypeIcon.Foreground = accentBrush;
+            slot.TypeText.Text = headerTitle;
+            slot.TypeText.Foreground = accentBrush;
+            slot.PinButton.Background = entry.IsPinned ? ClipPinActiveBgBrush : ClipPinInactiveBgBrush;
+            slot.PinIcon.Foreground = entry.IsPinned ? ClipPinActiveFgBrush : ClipWhite200Brush;
+
+            if (slot.FooterLabelBlock is not null)
+            {
+                var nextFooter = ResolveClipboardFooterLabel(entry);
+                if (!string.Equals(slot.LastFooterLabel, nextFooter, StringComparison.Ordinal))
+                {
+                    slot.LastFooterLabel = nextFooter;
+                    slot.FooterLabelBlock.Text = nextFooter;
+                }
+            }
+        }
+
+        var rel = FormatRelativeTime(entry.CreatedAt);
+        if (!string.Equals(slot.LastTimeText, rel, StringComparison.Ordinal))
+        {
+            slot.LastTimeText = rel;
+            slot.TimeText.Text = rel;
+        }
+    }
+
+    private void ApplyTypographyToClipboardCard(ClipboardCardSlot slot)
+    {
+        foreach (var (tb, baseSize) in slot.TypographyTargets)
+        {
+            tb.FontFamily = _currentFontFamily;
+            tb.FontSize = ScaleTypographySize(baseSize);
+        }
+    }
+
+    private async Task LoadClipboardThumbnailAsync(ClipboardCardSlot slot, string contentHash, byte[] pngBytes)
+    {
+        if (slot.IsDisposed || slot.PreviewImage is null)
+        {
+            return;
+        }
+
+        var cacheKey = !string.IsNullOrEmpty(contentHash)
+            ? contentHash
+            : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(pngBytes));
+
+        if (_clipboardThumbnailCache.TryGetValue(cacheKey, out var cachedBitmap))
+        {
+            slot.PreviewImage.Source = cachedBitmap;
+            return;
+        }
+
+        var bmp = await DecodeBitmapImageAsync(pngBytes, decodePixelWidth: 140);
+        if (bmp is null)
+        {
+            return;
+        }
+
+        if (!_clipboardThumbnailCache.ContainsKey(cacheKey))
+        {
+            if (_clipboardThumbnailCache.Count >= 64)
+            {
+                while (_clipboardThumbnailLru.Count > 0 && _clipboardThumbnailCache.Count >= 64)
+                {
+                    var oldestKey = _clipboardThumbnailLru.Dequeue();
+                    _clipboardThumbnailCache.Remove(oldestKey);
+                }
+            }
+            _clipboardThumbnailCache[cacheKey] = bmp;
+            _clipboardThumbnailLru.Enqueue(cacheKey);
+        }
+
+        if (!slot.IsDisposed && slot.PreviewImage is not null)
+        {
+            slot.PreviewImage.Source = _clipboardThumbnailCache[cacheKey];
+        }
+    }
+
+    private static Border CreateMiniFileTile(double leftMargin, Brush fill, string glyph, double size = 34) =>
         new()
         {
             Width = size,
             Height = size,
             CornerRadius = new CornerRadius(9),
             Margin = new Thickness(leftMargin, 0, 0, 0),
-            Background = new SolidColorBrush(fill),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(75, 0, 0, 0)),
+            Background = fill,
+            BorderBrush = ClipMiniTileBorderBrush,
             BorderThickness = new Thickness(1),
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
             Child = new FontIcon
             {
-                FontFamily = new FontFamily("Segoe Fluent Icons"),
+                FontFamily = IconsFontFamily,
                 Glyph = glyph,
                 FontSize = size * 0.44,
-                Foreground = new SolidColorBrush(Color.FromArgb(245, 255, 255, 255)),
+                Foreground = ClipWhite245Brush,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             }
@@ -1890,15 +2239,6 @@ public sealed partial class IslandWindow : Window
         ClipboardScrollViewer.ChangeView(target, null, null, disableAnimation: false);
     }
 
-    private static async Task LoadImageIntoControlAsync(Image imageControl, byte[] pngBytes)
-    {
-        var bmp = await DecodeBitmapImageAsync(pngBytes);
-        if (bmp is not null)
-        {
-            imageControl.Source = bmp;
-        }
-    }
-
     private void ClipboardFilterButton_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not Button btn || btn.Tag is not string tag)
@@ -1933,16 +2273,10 @@ public sealed partial class IslandWindow : Window
 
     private static void ApplyClipboardPillStyle(Button button, bool active)
     {
-        button.Background = active
-            ? new SolidColorBrush(Color.FromArgb(86, 238, 242, 252))
-            : new SolidColorBrush(Color.FromArgb(24, 255, 255, 255));
-        button.BorderBrush = active
-            ? new SolidColorBrush(Color.FromArgb(128, 255, 255, 255))
-            : new SolidColorBrush(Color.FromArgb(24, 255, 255, 255));
+        button.Background = active ? ClipPillActiveBgBrush : ClipPillInactiveBgBrush;
+        button.BorderBrush = active ? ClipPillActiveBorderBrush : ClipPillInactiveBorderBrush;
         button.BorderThickness = new Thickness(1);
-        button.Foreground = active
-            ? new SolidColorBrush(Color.FromArgb(255, 255, 255, 255))
-            : new SolidColorBrush(Color.FromArgb(205, 255, 255, 255));
+        button.Foreground = active ? ClipPillActiveFgBrush : ClipPillInactiveFgBrush;
         button.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
     }
 
@@ -2088,13 +2422,7 @@ public sealed partial class IslandWindow : Window
         try
         {
             Win32Native.GetWindowThreadProcessId(hwnd, out var pid);
-            if (pid == 0)
-            {
-                return string.Empty;
-            }
-
-            using var proc = Process.GetProcessById((int)pid);
-            return proc.ProcessName ?? string.Empty;
+            return Win32Native.TryGetProcessNameById(pid);
         }
         catch
         {
@@ -2147,10 +2475,17 @@ public sealed partial class IslandWindow : Window
             _activeTab == IslandTab.Clipboard &&
             ClipboardTabContent.Visibility == Visibility.Visible)
         {
-            ClipboardHeaderRow.Measure(new Windows.Foundation.Size(900, 160));
-            if (ClipboardHeaderRow.DesiredSize.Width > 1)
+            if (double.IsNaN(_cachedClipboardHeaderWidthDip))
             {
-                baseW = Math.Max(baseW, Math.Ceiling(ClipboardHeaderRow.DesiredSize.Width) + 34.0);
+                ClipboardHeaderRow.Measure(new Windows.Foundation.Size(900, 160));
+                if (ClipboardHeaderRow.DesiredSize.Width > 1)
+                {
+                    _cachedClipboardHeaderWidthDip = Math.Ceiling(ClipboardHeaderRow.DesiredSize.Width) + 34.0;
+                }
+            }
+            if (!double.IsNaN(_cachedClipboardHeaderWidthDip))
+            {
+                baseW = Math.Max(baseW, _cachedClipboardHeaderWidthDip);
             }
         }
         return baseW;
@@ -2488,23 +2823,17 @@ public sealed partial class IslandWindow : Window
             ? $"Active: {string.Join(", ", allApps)}"
             : "No app accessing microphone, camera, or screen";
 
-        MicBadgeDot.Fill = status.IsMicInUse
-            ? new SolidColorBrush(Color.FromArgb(255, 52, 211, 153))
-            : new SolidColorBrush(Color.FromArgb(100, 255, 255, 255));
+        MicBadgeDot.Fill = status.IsMicInUse ? PrivacyMicActiveBrush : PrivacyIdleDotBrush;
         MicBadgeText.Text = status.IsMicInUse ? $"Mic: {string.Join(", ", status.MicApps)}" : "Mic: Idle";
-        ToolTipService.SetToolTip(MicPrivacyBadge, status.IsMicInUse ? $"Microphone: {string.Join(", ", status.MicApps)}" : "Microphone: Idle");
+        SetToolTipIfChanged(MicPrivacyBadge, ref _lastMicBadgeTooltip, status.IsMicInUse ? $"Microphone: {string.Join(", ", status.MicApps)}" : "Microphone: Idle");
 
-        CamBadgeDot.Fill = status.IsCameraInUse
-            ? new SolidColorBrush(Color.FromArgb(255, 251, 146, 60))
-            : new SolidColorBrush(Color.FromArgb(100, 255, 255, 255));
+        CamBadgeDot.Fill = status.IsCameraInUse ? PrivacyCamActiveBrush : PrivacyIdleDotBrush;
         CamBadgeText.Text = status.IsCameraInUse ? $"Cam: {string.Join(", ", status.CameraApps)}" : "Cam: Idle";
-        ToolTipService.SetToolTip(CamPrivacyBadge, status.IsCameraInUse ? $"Camera: {string.Join(", ", status.CameraApps)}" : "Camera: Idle");
+        SetToolTipIfChanged(CamPrivacyBadge, ref _lastCamBadgeTooltip, status.IsCameraInUse ? $"Camera: {string.Join(", ", status.CameraApps)}" : "Camera: Idle");
 
-        ScreenBadgeDot.Fill = status.IsScreenCaptureInUse
-            ? new SolidColorBrush(Color.FromArgb(255, 244, 63, 94))
-            : new SolidColorBrush(Color.FromArgb(100, 255, 255, 255));
+        ScreenBadgeDot.Fill = status.IsScreenCaptureInUse ? PrivacyScreenActiveBrush : PrivacyIdleDotBrush;
         ScreenBadgeText.Text = status.IsScreenCaptureInUse ? $"Screen: {string.Join(", ", status.ScreenApps)}" : "Screen: Idle";
-        ToolTipService.SetToolTip(ScreenPrivacyBadge, status.IsScreenCaptureInUse ? $"Screen: {string.Join(", ", status.ScreenApps)}" : "Screen: Idle");
+        SetToolTipIfChanged(ScreenPrivacyBadge, ref _lastScreenBadgeTooltip, status.IsScreenCaptureInUse ? $"Screen: {string.Join(", ", status.ScreenApps)}" : "Screen: Idle");
 
         UpdateHeaderBadgeText();
 
@@ -2869,6 +3198,12 @@ public sealed partial class IslandWindow : Window
 
     private void OnPeriodicTick()
     {
+        UpdatePeriodicTickInterval();
+        if (_isHidden)
+        {
+            return;
+        }
+
         var nowStr = DateTime.Now.ToString("HH:mm:ss");
         if (!string.Equals(_lastClockText, nowStr, StringComparison.Ordinal))
         {
@@ -2886,6 +3221,21 @@ public sealed partial class IslandWindow : Window
         }
 
         UpdateTimelineUi();
+    }
+
+    private void UpdatePeriodicTickInterval()
+    {
+        if (_tickTimer is null)
+        {
+            return;
+        }
+
+        var targetMs = !_isHidden && (IsMediaActive || _screenRecorder.IsRecording) ? 250 : 1000;
+        var currentMs = (int)_tickTimer.Interval.TotalMilliseconds;
+        if (currentMs != targetMs)
+        {
+            _tickTimer.Interval = TimeSpan.FromMilliseconds(targetMs);
+        }
     }
 
     private void UpdateEqualizerAnimationFrame()
@@ -3696,19 +4046,25 @@ public sealed partial class IslandWindow : Window
         var settings = _settingsService.Current;
         var hwnd = IslandWindowInterop.GetHwnd(this);
         var isDesktopVisible = true;
+        var isWallpaperOccluded = false;
         var isCursorAtTopEdge = false;
 
-        if (settings.ShowOnlyOnDesktop && !_isManuallyHidden)
+        var needDesktopVisibility = settings.ShowOnlyOnDesktop && !_isManuallyHidden;
+        if (needDesktopVisibility || _wallpaperWindow is not null)
         {
-            isDesktopVisible = DesktopVisibilityDetector.IsDesktopVisibleOnWindowMonitor(hwnd);
-            if (!isDesktopVisible)
+            DesktopVisibilityDetector.InspectMonitorVisibility(hwnd, out var detectedDesktopVisible, out isWallpaperOccluded);
+            if (needDesktopVisibility)
             {
-                var notchWidthDip = ComputeNotchTopTriggerWidthDip(settings);
-                isCursorAtTopEdge = DesktopVisibilityDetector.IsCursorAtTopEdgeZone(hwnd, notchWidthDip);
+                isDesktopVisible = detectedDesktopVisible;
+                if (!isDesktopVisible)
+                {
+                    var notchWidthDip = ComputeNotchTopTriggerWidthDip(settings);
+                    isCursorAtTopEdge = DesktopVisibilityDetector.IsCursorAtTopEdgeZone(hwnd, notchWidthDip);
+                }
             }
         }
 
-        _wallpaperWindow?.SetPlaybackActive(true);
+        _wallpaperWindow?.SetPlaybackActive(!isWallpaperOccluded);
 
         var isCursorInsideWindow = false;
         if (!_isHidden && !_isSlidingOut && Win32Native.GetCursorPos(out var cursorPt) && TryGetVisiblePillScreenRect(hwnd, out var winRect))
@@ -3882,6 +4238,7 @@ public sealed partial class IslandWindow : Window
             _isHidden = false;
             _isSlidingOut = false;
             _lastObscuringHwnd = IntPtr.Zero;
+            OnPeriodicTick();
             UpdateCollapsedStateUi();
 
             // Compute collapsed size cleanly tucked above the top edge, then slide down into view.
@@ -4178,6 +4535,7 @@ public sealed partial class IslandWindow : Window
 
     private void SyncRenderLoopState()
     {
+        UpdatePeriodicTickInterval();
         var needLoop = _isGeometryAnimating || ShouldRunPlaybackAnimation();
         if (needLoop && !_isRenderLoopAttached)
         {
@@ -4582,6 +4940,17 @@ public sealed partial class IslandWindow : Window
             var w = Math.Max(1f, width);
             var h = Math.Max(1f, height);
             var r = Math.Clamp(radius, 1f, Math.Min(w, h) * 0.5f);
+            var clampedEar = isNotch ? Math.Max(2f, earDip) : 0f;
+
+            if (_lastClipIsNotch == isNotch &&
+                Math.Abs(_lastClipWidth - w) < 0.05f &&
+                Math.Abs(_lastClipHeight - h) < 0.05f &&
+                Math.Abs(_lastClipRadius - r) < 0.05f &&
+                Math.Abs(_lastClipEarDip - clampedEar) < 0.05f)
+            {
+                return;
+            }
+
             if (isNotch)
             {
                 if (_shellClipDevice is null || _shellClipDevice.IsDeviceLost())
@@ -4589,7 +4958,7 @@ public sealed partial class IslandWindow : Window
                     _shellClipDevice = Microsoft.Graphics.Canvas.CanvasDevice.GetSharedDevice();
                 }
 
-                var nextGeom = NotchShapeGeometry.CreateFillGeometry(_shellClipDevice, w, h, Math.Max(2f, earDip), r);
+                var nextGeom = NotchShapeGeometry.CreateFillGeometry(_shellClipDevice, w, h, clampedEar, r);
                 _shellPathClipGeom.Path = new Microsoft.UI.Composition.CompositionPath(nextGeom);
                 _shellClip.Geometry = _shellPathClipGeom;
                 _retiredShellClipGeom?.Dispose();
@@ -4603,6 +4972,12 @@ public sealed partial class IslandWindow : Window
                 _shellClipGeom.CornerRadius = new System.Numerics.Vector2(r, r);
                 _shellClip.Geometry = _shellClipGeom;
             }
+
+            _lastClipWidth = w;
+            _lastClipHeight = h;
+            _lastClipRadius = r;
+            _lastClipEarDip = clampedEar;
+            _lastClipIsNotch = isNotch;
         }
         catch
         {
@@ -5141,6 +5516,16 @@ public sealed partial class IslandWindow : Window
         _settingsService.SettingsChanged -= OnSettingsChanged;
         _mediaService.TrackChanged -= OnMediaTrackChanged;
         _clipboardStore.Changed -= OnClipboardStoreChanged;
+        _clipboardMonitor.Dispose();
+        _clipboardStore.Flush();
+        ClipboardItemsPanel.Children.Clear();
+        foreach (var slot in _clipboardCardCache.Values)
+        {
+            DisposeClipboardCardSlot(slot);
+        }
+        _clipboardCardCache.Clear();
+        _clipboardThumbnailCache.Clear();
+        _clipboardThumbnailLru.Clear();
         _coreAudioService.SpeakerVolumeChanged -= OnSpeakerVolumeChanged;
         _coreAudioService.MicMuteChanged -= OnMicMuteChanged;
         _brightnessService.ExternalBrightnessChanged -= OnExternalBrightnessChanged;
@@ -5200,11 +5585,12 @@ public sealed partial class IslandWindow : Window
         }
 
         var hwnd = IslandWindowInterop.GetHwnd(this);
+        DesktopVisibilityDetector.InspectMonitorVisibility(hwnd, out _, out var isWallpaperOccluded);
         _wallpaperWindow ??= new WallpaperWindow(hwnd);
         _wallpaperWindow.ApplySettingsAndPlay(
             settings.VideoWallpaperPath,
             settings.MuteVideoWallpaper,
-            shouldPlay: true,
+            shouldPlay: !isWallpaperOccluded,
             settings.WallpaperGrayscale,
             settings.WallpaperSaturationPercent,
             settings.WallpaperRedPercent,
@@ -5227,6 +5613,57 @@ public sealed partial class IslandWindow : Window
         if (diff.TotalMinutes < 60) return $"{(int)diff.TotalMinutes}m";
         if (diff.TotalHours < 24) return $"{(int)diff.TotalHours}h";
         return $"{(int)diff.TotalDays}d";
+    }
+
+    private sealed class ClipboardCardSlot
+    {
+        public ClipboardCardSlot(
+            ClipboardEntry entry,
+            Button cardButton,
+            Grid cardGrid,
+            Grid headerBar,
+            FontIcon typeIcon,
+            TextBlock typeText,
+            TextBlock timeText,
+            Button pinButton,
+            FontIcon pinIcon,
+            Image? previewImage,
+            TextBlock? footerLabelBlock,
+            List<(TextBlock TextBlock, double BaseFontSize)> typographyTargets,
+            string lastTimeText,
+            string? lastFooterLabel)
+        {
+            Entry = entry;
+            CardButton = cardButton;
+            CardGrid = cardGrid;
+            HeaderBar = headerBar;
+            TypeIcon = typeIcon;
+            TypeText = typeText;
+            TimeText = timeText;
+            PinButton = pinButton;
+            PinIcon = pinIcon;
+            PreviewImage = previewImage;
+            FooterLabelBlock = footerLabelBlock;
+            TypographyTargets = typographyTargets;
+            LastTimeText = lastTimeText;
+            LastFooterLabel = lastFooterLabel;
+        }
+
+        public ClipboardEntry Entry { get; set; }
+        public Button CardButton { get; }
+        public Grid CardGrid { get; }
+        public Grid HeaderBar { get; }
+        public FontIcon TypeIcon { get; }
+        public TextBlock TypeText { get; }
+        public TextBlock TimeText { get; }
+        public Button PinButton { get; }
+        public FontIcon PinIcon { get; }
+        public Image? PreviewImage { get; }
+        public TextBlock? FooterLabelBlock { get; }
+        public List<(TextBlock TextBlock, double BaseFontSize)> TypographyTargets { get; }
+        public string LastTimeText { get; set; }
+        public string? LastFooterLabel { get; set; }
+        public bool IsDisposed { get; set; }
     }
 
     private sealed record LyricButtonEntry(Button Button, TextBlock Text, Border Indicator);
