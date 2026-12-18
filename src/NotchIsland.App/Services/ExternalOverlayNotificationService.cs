@@ -208,35 +208,45 @@ public sealed class ExternalOverlayNotificationService : IDisposable
 
         var anyUndismissed = false;
         var anyInvoked = false;
-        foreach (var card in cards)
+        try
         {
-            if (card.Payload is not null && ShouldEmit(card.Payload.DedupeKey, now))
+            foreach (var card in cards)
             {
-                _recentEmitted[card.Payload.DedupeKey] = now;
-                if (_captureToIsland)
+                if (card.Payload is not null && ShouldEmit(card.Payload.DedupeKey, now))
                 {
-                    _notificationService.PublishExternalNotification(
-                        card.Payload.AppId,
-                        card.Payload.AppName,
-                        card.Payload.Title,
-                        card.Payload.Body);
+                    _recentEmitted[card.Payload.DedupeKey] = now;
+                    if (_captureToIsland)
+                    {
+                        _notificationService.PublishExternalNotification(
+                            card.Payload.AppId,
+                            card.Payload.AppName,
+                            card.Payload.Title,
+                            card.Payload.Body);
+                    }
                 }
-            }
 
-            if (card.CloseButton is not null)
-            {
-                if (TryInvoke(card.CloseButton))
+                if (card.CloseButton is not null)
                 {
-                    anyInvoked = true;
+                    if (TryInvoke(card.CloseButton))
+                    {
+                        anyInvoked = true;
+                    }
+                    else
+                    {
+                        anyUndismissed = true;
+                    }
                 }
                 else
                 {
                     anyUndismissed = true;
                 }
             }
-            else
+        }
+        finally
+        {
+            foreach (var card in cards)
             {
-                anyUndismissed = true;
+                ReleaseComQuietly(card.CloseButton);
             }
         }
 
@@ -282,42 +292,61 @@ public sealed class ExternalOverlayNotificationService : IDisposable
     private static List<CapturedCard> ExtractCards(IUIAutomation uia, IntPtr hwnd)
     {
         var results = new List<CapturedCard>();
-        if (uia.ElementFromHandle(hwnd, out var root) != 0 || root is null)
+        IUIAutomationElement? root = null;
+        IUIAutomationCondition? trueCondition = null;
+        IUIAutomationElementArray? children = null;
+        try
         {
-            return results;
-        }
-
-        if (uia.CreateTrueCondition(out var trueCondition) != 0 || trueCondition is null)
-        {
-            return results;
-        }
-
-        if (root.FindAll(TreeScopeChildren, trueCondition, out var children) == 0 && children is not null)
-        {
-            children.get_Length(out var childCount);
-            for (var i = 0; i < childCount; i++)
+            if (uia.ElementFromHandle(hwnd, out root) != 0 || root is null)
             {
-                children.GetElement(i, out var child);
-                if (child is null)
-                {
-                    continue;
-                }
+                return results;
+            }
 
-                var card = ParseSubtreeAsCard(child, trueCondition);
-                if (card is not null)
+            if (uia.CreateTrueCondition(out trueCondition) != 0 || trueCondition is null)
+            {
+                return results;
+            }
+
+            if (root.FindAll(TreeScopeChildren, trueCondition, out children) == 0 && children is not null)
+            {
+                children.get_Length(out var childCount);
+                for (var i = 0; i < childCount; i++)
                 {
-                    results.Add(card);
+                    children.GetElement(i, out var child);
+                    if (child is null)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        var card = ParseSubtreeAsCard(child, trueCondition);
+                        if (card is not null)
+                        {
+                            results.Add(card);
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseComQuietly(child);
+                    }
+                }
+            }
+
+            if (results.Count == 0)
+            {
+                var fallback = ParseSubtreeAsCard(root, trueCondition);
+                if (fallback is not null)
+                {
+                    results.Add(fallback);
                 }
             }
         }
-
-        if (results.Count == 0)
+        finally
         {
-            var fallback = ParseSubtreeAsCard(root, trueCondition);
-            if (fallback is not null)
-            {
-                results.Add(fallback);
-            }
+            ReleaseComQuietly(children);
+            ReleaseComQuietly(trueCondition);
+            ReleaseComQuietly(root);
         }
 
         return results;
@@ -325,108 +354,138 @@ public sealed class ExternalOverlayNotificationService : IDisposable
 
     private static CapturedCard? ParseSubtreeAsCard(IUIAutomationElement container, IUIAutomationCondition trueCondition)
     {
-        if (container.FindAll(TreeScopeDescendants, trueCondition, out var descendants) != 0 || descendants is null)
-        {
-            return null;
-        }
-
-        descendants.get_Length(out var count);
-        if (count == 0)
-        {
-            return null;
-        }
-
-        string? appName = null;
-        string? message = null;
-        string? groupedCount = null;
-        string? extra1 = null;
-        string? extra2 = null;
-        string? statusTitle = null;
-        string? statusSubtitle = null;
+        IUIAutomationElementArray? descendants = null;
         IUIAutomationElement? closeButton = null;
+        var transferredCloseButton = false;
 
-        for (var i = 0; i < count; i++)
+        try
         {
-            descendants.GetElement(i, out var el);
-            if (el is null)
+            if (container.FindAll(TreeScopeDescendants, trueCondition, out descendants) != 0 || descendants is null)
             {
-                continue;
+                return null;
             }
 
-            el.get_CurrentAutomationId(out var aid);
-            if (string.IsNullOrEmpty(aid))
+            descendants.get_Length(out var count);
+            if (count == 0)
             {
-                continue;
+                return null;
             }
 
-            switch (aid)
+            string? appName = null;
+            string? message = null;
+            string? groupedCount = null;
+            string? extra1 = null;
+            string? extra2 = null;
+            string? statusTitle = null;
+            string? statusSubtitle = null;
+
+            for (var i = 0; i < count; i++)
             {
-                case "NotificationIconImage":
-                    el.get_CurrentHelpText(out var help);
-                    if (!string.IsNullOrWhiteSpace(help))
+                descendants.GetElement(i, out var el);
+                if (el is null)
+                {
+                    continue;
+                }
+
+                var retained = false;
+                try
+                {
+                    el.get_CurrentAutomationId(out var aid);
+                    if (string.IsNullOrEmpty(aid))
                     {
-                        appName = help;
+                        continue;
                     }
-                    break;
 
-                case "MessageTextBlock":
-                    el.get_CurrentName(out message);
-                    break;
-
-                case "GroupedNotificationCountTextBlock":
-                    if (IsOnScreen(el))
+                    switch (aid)
                     {
-                        el.get_CurrentName(out groupedCount);
-                    }
-                    break;
+                        case "NotificationIconImage":
+                            el.get_CurrentHelpText(out var help);
+                            if (!string.IsNullOrWhiteSpace(help))
+                            {
+                                appName = help;
+                            }
+                            break;
 
-                case "ExtraInfo1TextBlock":
-                    if (IsOnScreen(el))
+                        case "MessageTextBlock":
+                            el.get_CurrentName(out message);
+                            break;
+
+                        case "GroupedNotificationCountTextBlock":
+                            if (IsOnScreen(el))
+                            {
+                                el.get_CurrentName(out groupedCount);
+                            }
+                            break;
+
+                        case "ExtraInfo1TextBlock":
+                            if (IsOnScreen(el))
+                            {
+                                el.get_CurrentName(out extra1);
+                            }
+                            break;
+
+                        case "ExtraInfo2TextBlock":
+                            if (IsOnScreen(el))
+                            {
+                                el.get_CurrentName(out extra2);
+                            }
+                            break;
+
+                        case "TitleTextBlock":
+                            el.get_CurrentName(out statusTitle);
+                            break;
+
+                        case "SubtitleTextBlock":
+                            if (IsOnScreen(el))
+                            {
+                                el.get_CurrentName(out statusSubtitle);
+                            }
+                            break;
+
+                        case "CloseButton":
+                            if (closeButton is null &&
+                                IsOnScreen(el) &&
+                                el.get_CurrentIsEnabled(out var isEnabled) == 0 &&
+                                isEnabled != 0)
+                            {
+                                closeButton = el;
+                                retained = true;
+                            }
+                            break;
+                    }
+                }
+                finally
+                {
+                    if (!retained)
                     {
-                        el.get_CurrentName(out extra1);
+                        ReleaseComQuietly(el);
                     }
-                    break;
-
-                case "ExtraInfo2TextBlock":
-                    if (IsOnScreen(el))
-                    {
-                        el.get_CurrentName(out extra2);
-                    }
-                    break;
-
-                case "TitleTextBlock":
-                    el.get_CurrentName(out statusTitle);
-                    break;
-
-                case "SubtitleTextBlock":
-                    if (IsOnScreen(el))
-                    {
-                        el.get_CurrentName(out statusSubtitle);
-                    }
-                    break;
-
-                case "CloseButton":
-                    if (IsOnScreen(el) && el.get_CurrentIsEnabled(out var isEnabled) == 0 && isEnabled != 0)
-                    {
-                        closeButton = el;
-                    }
-                    break;
+                }
             }
+
+            var payload = ExternalNotificationFormatter.Format(
+                appName,
+                !string.IsNullOrWhiteSpace(message) ? message : statusTitle,
+                groupedCount,
+                !string.IsNullOrWhiteSpace(message) ? extra1 : statusSubtitle,
+                !string.IsNullOrWhiteSpace(message) ? extra2 : null);
+
+            if (payload is null && closeButton is null)
+            {
+                return null;
+            }
+
+            transferredCloseButton = closeButton is not null;
+            return new CapturedCard(payload, closeButton);
         }
-
-        var payload = ExternalNotificationFormatter.Format(
-            appName,
-            !string.IsNullOrWhiteSpace(message) ? message : statusTitle,
-            groupedCount,
-            !string.IsNullOrWhiteSpace(message) ? extra1 : statusSubtitle,
-            !string.IsNullOrWhiteSpace(message) ? extra2 : null);
-
-        if (payload is null && closeButton is null)
+        finally
         {
-            return null;
+            if (!transferredCloseButton)
+            {
+                ReleaseComQuietly(closeButton);
+            }
+            ReleaseComQuietly(descendants);
         }
-
-        return new CapturedCard(payload, closeButton);
     }
 
     private static bool IsOnScreen(IUIAutomationElement el) =>
@@ -434,9 +493,10 @@ public sealed class ExternalOverlayNotificationService : IDisposable
 
     private static bool TryInvoke(IUIAutomationElement button)
     {
+        object? patternObj = null;
         try
         {
-            if (button.GetCurrentPattern(UIAInvokePatternId, out var patternObj) == 0 &&
+            if (button.GetCurrentPattern(UIAInvokePatternId, out patternObj) == 0 &&
                 patternObj is IUIAutomationInvokePattern invokePattern)
             {
                 return invokePattern.Invoke() == 0;
@@ -445,7 +505,25 @@ public sealed class ExternalOverlayNotificationService : IDisposable
         catch
         {
         }
+        finally
+        {
+            ReleaseComQuietly(patternObj);
+        }
         return false;
+    }
+
+    private static void ReleaseComQuietly(object? comObject)
+    {
+        if (comObject is not null && Marshal.IsComObject(comObject))
+        {
+            try
+            {
+                Marshal.ReleaseComObject(comObject);
+            }
+            catch
+            {
+            }
+        }
     }
 
     public void Dispose()
@@ -483,22 +561,22 @@ public sealed class ExternalOverlayNotificationService : IDisposable
         void CompareElements();
         void CompareRuntimeIds();
         void GetRootElement();
-        int ElementFromHandle(IntPtr hwnd, out IUIAutomationElement element);
+        [PreserveSig] int ElementFromHandle(IntPtr hwnd, out IUIAutomationElement element);
         void ElementFromPoint();
         void GetFocusedElement();
         void GetRootElementBuildCache();
         void ElementFromHandleBuildCache();
         void ElementFromPointBuildCache();
         void GetFocusedElementBuildCache();
-        int CreateTreeWalker();
+        [PreserveSig] int CreateTreeWalker();
         void get_ControlViewWalker();
         void get_ContentViewWalker();
         void get_RawViewWalker();
-        int get_RawViewCondition(out IUIAutomationCondition condition);
-        int get_ControlViewCondition(out IUIAutomationCondition condition);
-        int get_ContentViewCondition(out IUIAutomationCondition condition);
+        [PreserveSig] int get_RawViewCondition(out IUIAutomationCondition condition);
+        [PreserveSig] int get_ControlViewCondition(out IUIAutomationCondition condition);
+        [PreserveSig] int get_ContentViewCondition(out IUIAutomationCondition condition);
         void CreateCacheRequest();
-        int CreateTrueCondition(out IUIAutomationCondition newCondition);
+        [PreserveSig] int CreateTrueCondition(out IUIAutomationCondition newCondition);
     }
 
     [ComImport]
@@ -513,8 +591,8 @@ public sealed class ExternalOverlayNotificationService : IDisposable
     [Guid("14314595-b4bc-4055-95f2-58f2e42c9855")]
     private interface IUIAutomationElementArray
     {
-        int get_Length(out int length);
-        int GetElement(int index, out IUIAutomationElement element);
+        [PreserveSig] int get_Length(out int length);
+        [PreserveSig] int GetElement(int index, out IUIAutomationElement element);
     }
 
     [ComImport]
@@ -524,40 +602,40 @@ public sealed class ExternalOverlayNotificationService : IDisposable
     {
         void SetFocus();
         void GetRuntimeId();
-        int FindFirst(int scope, IUIAutomationCondition condition, out IUIAutomationElement found);
-        int FindAll(int scope, IUIAutomationCondition condition, out IUIAutomationElementArray found);
+        [PreserveSig] int FindFirst(int scope, IUIAutomationCondition condition, out IUIAutomationElement found);
+        [PreserveSig] int FindAll(int scope, IUIAutomationCondition condition, out IUIAutomationElementArray found);
         void FindFirstBuildCache();
         void FindAllBuildCache();
         void BuildUpdatedCache();
-        int GetCurrentPropertyValue(int propertyId, out object retVal);
+        [PreserveSig] int GetCurrentPropertyValue(int propertyId, out object retVal);
         void GetCurrentPropertyValueEx();
         void GetCachedPropertyValue();
         void GetCachedPropertyValueEx();
-        int GetCurrentPatternAs();
+        [PreserveSig] int GetCurrentPatternAs();
         void GetCachedPatternAs();
-        int GetCurrentPattern(int patternId, [MarshalAs(UnmanagedType.IUnknown)] out object patternObject);
+        [PreserveSig] int GetCurrentPattern(int patternId, [MarshalAs(UnmanagedType.IUnknown)] out object patternObject);
         void GetCachedPattern();
         void GetCachedParent();
         void GetCachedChildren();
-        int get_CurrentProcessId(out int retVal);
-        int get_CurrentControlType(out int retVal);
+        [PreserveSig] int get_CurrentProcessId(out int retVal);
+        [PreserveSig] int get_CurrentControlType(out int retVal);
         void get_CurrentLocalizedControlType();
-        int get_CurrentName([MarshalAs(UnmanagedType.BStr)] out string retVal);
+        [PreserveSig] int get_CurrentName([MarshalAs(UnmanagedType.BStr)] out string retVal);
         void get_CurrentAcceleratorKey();
         void get_CurrentAccessKey();
         void get_CurrentHasKeyboardFocus();
         void get_CurrentIsKeyboardFocusable();
-        int get_CurrentIsEnabled(out int retVal);
-        int get_CurrentAutomationId([MarshalAs(UnmanagedType.BStr)] out string retVal);
-        int get_CurrentClassName([MarshalAs(UnmanagedType.BStr)] out string retVal);
-        int get_CurrentHelpText([MarshalAs(UnmanagedType.BStr)] out string retVal);
+        [PreserveSig] int get_CurrentIsEnabled(out int retVal);
+        [PreserveSig] int get_CurrentAutomationId([MarshalAs(UnmanagedType.BStr)] out string retVal);
+        [PreserveSig] int get_CurrentClassName([MarshalAs(UnmanagedType.BStr)] out string retVal);
+        [PreserveSig] int get_CurrentHelpText([MarshalAs(UnmanagedType.BStr)] out string retVal);
         void get_CurrentCulture();
         void get_CurrentIsControlElement();
         void get_CurrentIsContentElement();
         void get_CurrentIsPassword();
         void get_CurrentNativeWindowHandle();
         void get_CurrentItemType();
-        int get_CurrentIsOffscreen(out int retVal);
+        [PreserveSig] int get_CurrentIsOffscreen(out int retVal);
     }
 
     [ComImport]
@@ -565,6 +643,6 @@ public sealed class ExternalOverlayNotificationService : IDisposable
     [Guid("fb377fbe-8ea6-46d5-9c73-6499642d3059")]
     private interface IUIAutomationInvokePattern
     {
-        int Invoke();
+        [PreserveSig] int Invoke();
     }
 }
